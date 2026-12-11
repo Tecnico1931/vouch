@@ -9,8 +9,9 @@ import {
   type FederatedPeer,
   type FriendshipInfo,
 } from './api';
+import { AboutFaqSection } from './AboutFaqSection';
 
-type TabId = 'friends' | 'circles' | 'agents' | 'federation' | 'demo';
+type TabId = 'friends' | 'circles' | 'agents' | 'federation' | 'demo' | 'about';
 
 const TOKEN_KEY = 'vouch_owner_token';
 
@@ -739,6 +740,13 @@ export function App() {
             </div>
           </div>
           <div className="pill-row">
+            <a
+              href="#about-faq"
+              className="pill"
+              style={{ textDecoration: 'none', color: 'var(--text)' }}
+            >
+              About &amp; FAQ ↓
+            </a>
             <span className="pill green">Open Source · MIT</span>
             <span className="pill blue">MCP OAuth 2.1 + A2A</span>
             <a
@@ -876,6 +884,12 @@ export function App() {
             </div>
           </div>
         </div>
+
+        <AboutFaqSection
+          issuer={window.location.origin}
+          deployBridgeUrl={DEPLOY_BRIDGE_VERCEL_URL}
+          onTryDemo={quickDemoLogin}
+        />
       </div>
     );
   }
@@ -929,6 +943,9 @@ export function App() {
         </button>
         <button className={`tab ${tab === 'demo' ? 'active' : ''}`} onClick={() => setTab('demo')}>
           Live Direct P2P Console
+        </button>
+        <button className={`tab ${tab === 'about' ? 'active' : ''}`} onClick={() => setTab('about')}>
+          About &amp; FAQ
         </button>
       </nav>
 
@@ -1799,6 +1816,14 @@ ${instantMcpResult.remote_mcp_url}`}</pre>
             </div>
           </section>
         </div>
+      )}
+
+      {tab === 'about' && (
+        <AboutFaqSection
+          issuer={dashboard.validator.issuer}
+          deployBridgeUrl={DEPLOY_BRIDGE_VERCEL_URL}
+          onGoToTab={setTab}
+        />
       )}
     </div>
   );
