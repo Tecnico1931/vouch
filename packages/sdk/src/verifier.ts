@@ -3,8 +3,10 @@ import {
   InMemoryNonceStore,
   VOUCH_HEADERS,
   VOUCH_VERSION,
+  verifyCircleCredential,
   verifyFriendshipCredential,
   verifyPopProof,
+  type CircleCredentialPayload,
   type FriendshipCredentialPayload,
   type RevocationEntry,
 } from '@vouch/protocol';
@@ -25,6 +27,23 @@ export interface VerifiedPeerContext {
 
 export type VerifyResult =
   | { ok: true; peer: VerifiedPeerContext }
+  | { ok: false; status: 401 | 403; code: string; error: string };
+
+export interface VerifiedCirclePeerContext {
+  agentId: string;
+  handle: string;
+  circleId: string;
+  circleName: string;
+  role: 'owner' | 'member';
+  members: string[];
+  scopes: string[];
+  issuer: string;
+  credentialId: string;
+  proofNonce: string;
+}
+
+export type VerifyCircleResult =
+  | { ok: true; peer: VerifiedCirclePeerContext }
   | { ok: false; status: 401 | 403; code: string; error: string };
 
 export interface VouchVerifierOptions {
@@ -268,6 +287,112 @@ export class VouchVerifier {
         friendshipId: cred.fid,
         revHash: cred.rev_hash,
         revEpoch: cred.rev_epoch,
+        scopes: cred.scopes,
+        issuer: cred.iss,
+        credentialId: cred.jti,
+        proofNonce,
+      },
+    };
+  }
+
+  /**
+   * Locally verifies a direct Peer-to-Peer Circle request (`vouch-circle-cred+jwt` + Ed25519 PoP).
+   * Confirms the Validator signed the circle roster, BOTH sender and this agent are active members,
+   * and the sender's Ed25519 private key signed this exact HTTP request & body.
+   */
+  async verifyIncomingCircle(params: {
+    method: string;
+    url: string;
+    headers: Headers | Record<string, string | undefined>;
+    rawBody: string | Uint8Array;
+  }): Promise<VerifyCircleResult> {
+    const getHeader = (name: string): string | null => {
+      if (params.headers instanceof Headers) return params.headers.get(name);
+      const lower = name.toLowerCase();
+      for (const [k, v] of Object.entries(params.headers)) {
+        if (k.toLowerCase() === lower && v !== undefined) return v;
+      }
+      return null;
+    };
+
+    const credentialJwt = getHeader(VOUCH_HEADERS.CREDENTIAL);
+    const proofJwt = getHeader(VOUCH_HEADERS.PROOF);
+    if (!credentialJwt || !proofJwt) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'MISSING_VOUCH_HEADERS',
+        error: `Direct circle peer authentication required (${VOUCH_HEADERS.CREDENTIAL} and ${VOUCH_HEADERS.PROOF})`,
+      };
+    }
+
+    let issuer: string;
+    try {
+      const unverified = decodeJwt(credentialJwt);
+      if (typeof unverified.iss !== 'string') throw new Error('Missing iss');
+      issuer = unverified.iss.replace(/\/$/, '');
+    } catch {
+      return { ok: false, status: 401, code: 'MALFORMED_CREDENTIAL', error: 'Malformed X-Vouch-Credential JWT' };
+    }
+
+    if (!this.trustedValidators.has(issuer)) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'UNTRUSTED_VALIDATOR',
+        error: `Circle credential issuer "${issuer}" is not trusted`,
+      };
+    }
+
+    let cred: CircleCredentialPayload;
+    try {
+      const jwks = await this.getJwks(issuer);
+      cred = await verifyCircleCredential({
+        credentialJwt,
+        jwks,
+        expectedIssuer: issuer,
+        expectedMemberAgentId: this.agentId,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'INVALID_CIRCLE_CREDENTIAL',
+        error: err instanceof Error ? err.message : 'Circle credential verification failed',
+      };
+    }
+
+    let proofNonce: string;
+    try {
+      const pop = await verifyPopProof({
+        proofJwt,
+        expectedPublicJwk: cred.sub_jwk,
+        method: params.method,
+        url: params.url,
+        body: params.rawBody,
+        credentialJwt,
+        maxSkewSeconds: this.maxSkewSeconds,
+        nonceStore: this.nonceStore,
+      });
+      proofNonce = pop.jti;
+    } catch (err) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'INVALID_POP',
+        error: err instanceof Error ? err.message : 'Sender Proof-of-Possession verification failed',
+      };
+    }
+
+    return {
+      ok: true,
+      peer: {
+        agentId: cred.sub,
+        handle: cred.sub_handle,
+        circleId: cred.cid,
+        circleName: cred.cname,
+        role: cred.role,
+        members: cred.members,
         scopes: cred.scopes,
         issuer: cred.iss,
         credentialId: cred.jti,

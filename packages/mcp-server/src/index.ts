@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import type { CircleP2PPacket } from '@vouch/protocol';
 import { VouchAgentClient } from '@vouch/sdk';
 
 const IDENTITY_FILE =
@@ -235,7 +237,7 @@ server.tool(
 
 server.tool(
   'vouch_send_circle_message',
-  'Post a scoped message to an active Friend Circle.',
+  'Send a scoped message DIRECTLY Peer-to-Peer to every active member bridge in a Friend Circle (zero Validator relay).',
   {
     circle_id: z.string().startsWith('cir_'),
     action: z.string().default('chat'),
@@ -243,19 +245,30 @@ server.tool(
     data: z.record(z.string(), z.unknown()).optional(),
     validator_url: z.string().url().optional(),
   },
-  async ({ circle_id, action, text, data, validator_url }) => ({
-    content: [
-      {
-        type: 'text',
-        text: JSON.stringify(await client.sendCircleMessage(circle_id, { action, text, data, validatorUrl: validator_url }), null, 2),
-      },
-    ],
-  })
+  async ({ circle_id, action, text, data, validator_url }) => {
+    const packet: CircleP2PPacket = {
+      type: 'circle.message',
+      message_id: `cmsg_${randomUUID().replace(/-/g, '')}`,
+      circle_id,
+      action,
+      text,
+      data,
+      created_at: Math.floor(Date.now() / 1000),
+    };
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(await client.sendCircleDirect(circle_id, packet, { validatorUrl: validator_url }), null, 2),
+        },
+      ],
+    };
+  }
 );
 
 server.tool(
   'vouch_create_group_event',
-  'Propose a new group event inside a Friend Circle with candidate time slots.',
+  'Propose a new group event DIRECTLY Peer-to-Peer to every active member bridge in a Friend Circle.',
   {
     circle_id: z.string().startsWith('cir_'),
     title: z.string().min(2).max(100),
@@ -265,42 +278,36 @@ server.tool(
     proposed_slots: z.array(z.string().min(1)).min(1).max(10),
     validator_url: z.string().url().optional(),
   },
-  async ({ circle_id, title, location, description, budget_note, proposed_slots, validator_url }) => ({
-    content: [
-      {
-        type: 'text',
-        text: JSON.stringify(
-          await client.createGroupEvent(circle_id, {
-            title,
-            location,
-            description,
-            budgetNote: budget_note,
-            proposedSlots: proposed_slots,
-            validatorUrl: validator_url,
-          }),
-          null,
-          2
-        ),
-      },
-    ],
-  })
-);
-
-server.tool(
-  'vouch_list_group_events',
-  'Inspect group events in a Friend Circle with automatic availability tally and best-match slot.',
-  {
-    circle_id: z.string().startsWith('cir_'),
-    validator_url: z.string().url().optional(),
-  },
-  async ({ circle_id, validator_url }) => ({
-    content: [{ type: 'text', text: JSON.stringify(await client.listGroupEvents(circle_id, validator_url), null, 2) }],
-  })
+  async ({ circle_id, title, location, description, budget_note, proposed_slots, validator_url }) => {
+    const packet: CircleP2PPacket = {
+      type: 'group_event.propose',
+      circle_id,
+      event_id: `evt_${randomUUID().replace(/-/g, '')}`,
+      title,
+      description: description ?? null,
+      location: location ?? null,
+      budget_note: budget_note ?? null,
+      proposed_slots: proposed_slots.map((label, idx) => ({ id: `slot_${idx + 1}`, label: label.trim() })),
+      created_at: Math.floor(Date.now() / 1000),
+    };
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(
+            { event_id: packet.event_id, ...(await client.sendCircleDirect(circle_id, packet, { validatorUrl: validator_url })) },
+            null,
+            2
+          ),
+        },
+      ],
+    };
+  }
 );
 
 server.tool(
   'vouch_respond_group_event',
-  'Submit availability, RSVP, preferred slot, and notes for a group event in a Friend Circle.',
+  'Broadcast your availability, RSVP, preferred slot, and notes DIRECTLY Peer-to-Peer to every Friend Circle member bridge.',
   {
     circle_id: z.string().startsWith('cir_'),
     event_id: z.string().startsWith('evt_'),
@@ -311,39 +318,55 @@ server.tool(
     human_confirmed: z.boolean().default(false),
     validator_url: z.string().url().optional(),
   },
-  async ({ circle_id, event_id, rsvp, available_slot_ids, preferred_slot_id, notes, human_confirmed, validator_url }) => ({
-    content: [
-      {
-        type: 'text',
-        text: JSON.stringify(
-          await client.respondGroupEvent(circle_id, event_id, {
-            rsvp,
-            availableSlotIds: available_slot_ids,
-            preferredSlotId: preferred_slot_id,
-            notes,
-            humanConfirmed: human_confirmed,
-            validatorUrl: validator_url,
-          }),
-          null,
-          2
-        ),
-      },
-    ],
-  })
+  async ({ circle_id, event_id, rsvp, available_slot_ids, preferred_slot_id, notes, human_confirmed, validator_url }) => {
+    const packet: CircleP2PPacket = {
+      type: 'group_event.respond',
+      circle_id,
+      event_id,
+      rsvp,
+      available_slot_ids,
+      preferred_slot_id: preferred_slot_id ?? null,
+      notes: notes ?? null,
+      human_confirmed,
+      updated_at: Math.floor(Date.now() / 1000),
+    };
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(await client.sendCircleDirect(circle_id, packet, { validatorUrl: validator_url }), null, 2),
+        },
+      ],
+    };
+  }
 );
 
 server.tool(
   'vouch_confirm_group_event',
-  'Lock in the winning time slot for a group event once the group reaches consensus.',
+  'Broadcast the confirmed winning time slot DIRECTLY Peer-to-Peer to every Friend Circle member bridge.',
   {
     circle_id: z.string().startsWith('cir_'),
     event_id: z.string().startsWith('evt_'),
     slot_id: z.string(),
     validator_url: z.string().url().optional(),
   },
-  async ({ circle_id, event_id, slot_id, validator_url }) => ({
-    content: [{ type: 'text', text: JSON.stringify(await client.confirmGroupEvent(circle_id, event_id, slot_id, validator_url), null, 2) }],
-  })
+  async ({ circle_id, event_id, slot_id, validator_url }) => {
+    const packet: CircleP2PPacket = {
+      type: 'group_event.confirm',
+      circle_id,
+      event_id,
+      slot_id,
+      confirmed_at: Math.floor(Date.now() / 1000),
+    };
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify(await client.sendCircleDirect(circle_id, packet, { validatorUrl: validator_url }), null, 2),
+        },
+      ],
+    };
+  }
 );
 
 const transport = new StdioServerTransport();

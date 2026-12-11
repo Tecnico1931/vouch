@@ -91,6 +91,89 @@ export const FriendshipCredentialPayloadSchema = z.object({
 
 export type FriendshipCredentialPayload = z.infer<typeof FriendshipCredentialPayloadSchema>;
 
+/**
+ * Validator-signed short-lived Circle Membership Credential (`vouch-circle-cred+jwt`).
+ * Proves the caller is an approved active member of a Friend Circle so circle peers
+ * can exchange chat & group event proposals directly Peer-to-Peer without the Validator
+ * ever seeing or storing a single message or event!
+ */
+export const CircleCredentialPayloadSchema = z.object({
+  iss: z.string().min(1),
+  jti: z.string().min(1),
+  iat: z.number().int(),
+  exp: z.number().int(),
+  vouch_v: z.literal(VOUCH_VERSION),
+  cid: z.string().startsWith('cir_'),
+  cname: z.string().min(1),
+  rev_hash: z.string().min(16),
+  sub: z.string().startsWith('vch1'),
+  sub_handle: z.string().startsWith('@'),
+  sub_jwk: Ed25519PublicJwkSchema,
+  role: z.enum(['owner', 'member']),
+  scopes: z.array(ScopeSchema),
+  members: z.array(z.string().startsWith('vch1')).min(1),
+  rev_epoch: z.number().int().min(1),
+});
+
+export type CircleCredentialPayload = z.infer<typeof CircleCredentialPayloadSchema>;
+
+export const CircleProposedSlotSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  notes: z.string().optional(),
+});
+
+export type CircleProposedSlot = z.infer<typeof CircleProposedSlotSchema>;
+
+export const CircleP2PPacketSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('circle.message'),
+    message_id: z.string().min(1),
+    circle_id: z.string().startsWith('cir_'),
+    action: ScopeSchema.default('chat'),
+    text: z.string().min(1).max(4000),
+    data: z.record(z.string(), z.unknown()).optional(),
+    created_at: z.number().int(),
+  }),
+  z.object({
+    type: z.literal('group_event.propose'),
+    circle_id: z.string().startsWith('cir_'),
+    event_id: z.string().startsWith('evt_'),
+    title: z.string().min(2).max(120),
+    description: z.string().max(400).nullable().optional(),
+    location: z.string().max(160).nullable().optional(),
+    budget_note: z.string().max(100).nullable().optional(),
+    proposed_slots: z.array(CircleProposedSlotSchema).min(1).max(10),
+    created_at: z.number().int(),
+  }),
+  z.object({
+    type: z.literal('group_event.respond'),
+    circle_id: z.string().startsWith('cir_'),
+    event_id: z.string().startsWith('evt_'),
+    rsvp: z.enum(['yes', 'maybe', 'no']).default('yes'),
+    available_slot_ids: z.array(z.string()).default([]),
+    preferred_slot_id: z.string().nullable().optional(),
+    notes: z.string().max(400).nullable().optional(),
+    human_confirmed: z.boolean().default(false),
+    updated_at: z.number().int(),
+  }),
+  z.object({
+    type: z.literal('group_event.confirm'),
+    circle_id: z.string().startsWith('cir_'),
+    event_id: z.string().startsWith('evt_'),
+    slot_id: z.string().min(1),
+    confirmed_at: z.number().int(),
+  }),
+  z.object({
+    type: z.literal('group_event.cancel'),
+    circle_id: z.string().startsWith('cir_'),
+    event_id: z.string().startsWith('evt_'),
+    cancelled_at: z.number().int(),
+  }),
+]);
+
+export type CircleP2PPacket = z.infer<typeof CircleP2PPacketSchema>;
+
 export const PopProofPayloadSchema = z.object({
   jti: z.string().min(8),
   iat: z.number().int(),

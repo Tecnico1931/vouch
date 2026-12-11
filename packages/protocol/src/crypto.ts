@@ -14,6 +14,7 @@ import {
   AgentAuthProofPayloadSchema,
   BilateralPactSchema,
   BilateralPactTermsSchema,
+  CircleCredentialPayloadSchema,
   Ed25519PrivateJwkSchema,
   Ed25519PublicJwkSchema,
   EndpointRecordPayloadSchema,
@@ -23,6 +24,7 @@ import {
   type AgentAuthProofPayload,
   type BilateralPact,
   type BilateralPactTerms,
+  type CircleCredentialPayload,
   type Ed25519PrivateJwk,
   type Ed25519PublicJwk,
   type EndpointRecordPayload,
@@ -345,6 +347,92 @@ export async function verifyFriendshipCredential(params: {
 
   if (computeRevocationHash(parsed.fid) !== parsed.rev_hash) {
     throw new Error('Credential rev_hash does not match fid');
+  }
+
+  return parsed;
+}
+
+/**
+ * Validator-signed short-lived Circle Membership Credential (`vouch-circle-cred+jwt`).
+ * Enables 100% direct Peer-to-Peer circle messaging & group event planning with ZERO
+ * event or message data ever touching the Validator.
+ */
+export async function issueCircleCredential(params: {
+  validatorPrivateJwk: Ed25519PrivateJwk;
+  validatorKid: string;
+  issuer: string;
+  circleId: string;
+  circleName: string;
+  subjectAgentId: string;
+  subjectHandle: string;
+  subjectPublicJwk: Ed25519PublicJwk;
+  role: 'owner' | 'member';
+  scopes: string[];
+  memberAgentIds: string[];
+  revEpoch: number;
+  ttlSeconds?: number;
+  nowSeconds?: number;
+}): Promise<{ credentialJwt: string; payload: CircleCredentialPayload }> {
+  const iat = params.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const ttl = params.ttlSeconds ?? 300;
+  const payload = CircleCredentialPayloadSchema.parse({
+    iss: params.issuer,
+    jti: `ccred_${randomUUID().replace(/-/g, '')}`,
+    iat,
+    exp: iat + ttl,
+    vouch_v: VOUCH_VERSION,
+    cid: params.circleId,
+    cname: params.circleName,
+    rev_hash: computeRevocationHash(`${params.circleId}:${params.subjectAgentId}`),
+    sub: params.subjectAgentId,
+    sub_handle: params.subjectHandle,
+    sub_jwk: params.subjectPublicJwk,
+    role: params.role,
+    scopes: params.scopes,
+    members: params.memberAgentIds,
+    rev_epoch: params.revEpoch,
+  });
+
+  const key = await importJWK(params.validatorPrivateJwk, 'EdDSA');
+  const credentialJwt = await new SignJWT(payload)
+    .setProtectedHeader({ alg: 'EdDSA', typ: 'vouch-circle-cred+jwt', kid: params.validatorKid })
+    .sign(key);
+
+  return { credentialJwt, payload };
+}
+
+export async function verifyCircleCredential(params: {
+  credentialJwt: string;
+  jwks: JSONWebKeySet;
+  expectedIssuer?: string;
+  expectedMemberAgentId: string;
+  nowSeconds?: number;
+}): Promise<CircleCredentialPayload> {
+  const keySet = createLocalJWKSet(params.jwks);
+  const currentDate = params.nowSeconds ? new Date(params.nowSeconds * 1000) : undefined;
+  const { payload } = await jwtVerify(params.credentialJwt, keySet, {
+    algorithms: ['EdDSA'],
+    typ: 'vouch-circle-cred+jwt',
+    issuer: params.expectedIssuer,
+    currentDate,
+  });
+
+  const parsed = CircleCredentialPayloadSchema.parse(payload);
+
+  if (!parsed.members.includes(params.expectedMemberAgentId)) {
+    throw new Error('This agent is not an authorized member in the Circle Credential roster');
+  }
+  if (!parsed.members.includes(parsed.sub)) {
+    throw new Error('Sender is not listed in the Circle Credential member roster');
+  }
+
+  const derivedSub = await deriveAgentIdentity(parsed.sub_jwk);
+  if (derivedSub.agentId !== parsed.sub) {
+    throw new Error('Circle credential subject agent_id does not match embedded sub_jwk');
+  }
+
+  if (computeRevocationHash(`${parsed.cid}:${parsed.sub}`) !== parsed.rev_hash) {
+    throw new Error('Circle credential rev_hash mismatch');
   }
 
   return parsed;

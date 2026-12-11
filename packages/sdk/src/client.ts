@@ -11,6 +11,7 @@ import {
   signPopProof,
   verifyEndpointRecord,
   type A2AAgentCard,
+  type CircleP2PPacket,
   type Ed25519PrivateJwk,
   type Ed25519PublicJwk,
   type TransportType,
@@ -503,15 +504,30 @@ export class VouchAgentClient {
   }
 
   // ---------------------------------------------------------------------------
-  // Cross-Vendor Friend Circles & Group Event Planning
+  // Cross-Vendor Friend Circles (Control-Plane Roster + True Direct P2P Fan-Out!)
+  // Zero messages or group event data ever pass through or are stored on the Validator.
   // ---------------------------------------------------------------------------
 
   async listCircles(validatorUrl = this.validatorUrl) {
-    return this.validatorRequest<{ agent: string; circles: Array<Record<string, unknown>> }>(
-      validatorUrl,
-      `/v1/agents/${encodeURIComponent(this.agentId)}/circles`,
-      { method: 'GET' }
-    );
+    return this.validatorRequest<{
+      agent: string;
+      circles: Array<{
+        circle_id: string;
+        name: string;
+        description: string | null;
+        my_status: string;
+        stores_events_on_validator: boolean;
+        members: Array<{
+          agent_id: string;
+          handle: string;
+          display_name: string;
+          endpoint_url: string | null;
+          role: 'owner' | 'member';
+          status: string;
+          scopes: string[];
+        }>;
+      }>;
+    }>(validatorUrl, `/v1/agents/${encodeURIComponent(this.agentId)}/circles`, { method: 'GET' });
   }
 
   async createCircle(options: {
@@ -558,95 +574,145 @@ export class VouchAgentClient {
     );
   }
 
-  async sendCircleMessage(
-    circleId: string,
-    options: { action?: string; text: string; data?: Record<string, unknown>; validatorUrl?: string }
-  ) {
-    return this.validatorRequest<{ ok: boolean; message_id: string; circle_id: string; from: string; action: string }>(
-      options.validatorUrl ?? this.validatorUrl,
-      `/v1/agents/${encodeURIComponent(this.agentId)}/circles/${encodeURIComponent(circleId)}/messages`,
-      {
-        method: 'POST',
-        body: {
-          action: options.action ?? 'chat',
-          text: options.text,
-          data: options.data,
-        },
-      }
-    );
-  }
-
-  async listGroupEvents(circleId: string, validatorUrl = this.validatorUrl) {
-    return this.validatorRequest<{ circle_id: string; count: number; events: Array<Record<string, unknown>> }>(
+  async leaveCircle(circleId: string, validatorUrl = this.validatorUrl) {
+    return this.validatorRequest<{ ok: boolean; circle_id: string; status: string }>(
       validatorUrl,
-      `/v1/agents/${encodeURIComponent(this.agentId)}/circles/${encodeURIComponent(circleId)}/events`,
-      { method: 'GET' }
+      `/v1/agents/${encodeURIComponent(this.agentId)}/circles/${encodeURIComponent(circleId)}/leave`,
+      { method: 'POST', body: {} }
     );
   }
 
-  async createGroupEvent(
+  async issueCircleCredential(circleId: string, validatorUrl = this.validatorUrl) {
+    return this.validatorRequest<{
+      credential: string;
+      expires_at: number;
+      circle_id: string;
+      circle_name: string;
+      rev_hash: string;
+      rev_epoch: number;
+      scopes: string[];
+      relays_messages: false;
+      stores_events: false;
+      members: Array<PeerInfo & { role: 'owner' | 'member'; scopes: string[] }>;
+    }>(validatorUrl, `/v1/circles/${encodeURIComponent(circleId)}/credentials/issue`, {
+      method: 'POST',
+      body: {},
+    });
+  }
+
+  /**
+   * Sends a Circle packet (chat message, group event proposal, RSVP, or slot confirmation)
+   * DIRECTLY Peer-to-Peer to every other active member's bridge endpoint (`POST /vouch/circle`),
+   * authenticated with a short-lived Validator-signed Circle Credential + per-peer Ed25519 PoP.
+   * ZERO message or event bytes pass through or are stored on the Validator!
+   */
+  async sendCircleDirect(
     circleId: string,
-    options: {
-      title: string;
-      description?: string;
-      location?: string;
-      budgetNote?: string;
-      proposedSlots: string[];
-      validatorUrl?: string;
-    }
+    packet: CircleP2PPacket,
+    opts?: { validatorUrl?: string }
   ) {
-    return this.validatorRequest<{ ok: boolean; event: Record<string, unknown> }>(
-      options.validatorUrl ?? this.validatorUrl,
-      `/v1/agents/${encodeURIComponent(this.agentId)}/circles/${encodeURIComponent(circleId)}/events`,
-      {
-        method: 'POST',
-        body: {
-          title: options.title,
-          description: options.description,
-          location: options.location,
-          budget_note: options.budgetNote,
-          proposed_slots: options.proposedSlots,
-        },
-      }
-    );
-  }
+    const issued = await this.issueCircleCredential(circleId, opts?.validatorUrl ?? this.validatorUrl);
+    const rawBody = JSON.stringify(packet);
 
-  async respondGroupEvent(
-    circleId: string,
-    eventId: string,
-    options: {
-      rsvp?: 'yes' | 'maybe' | 'no';
-      availableSlotIds?: string[];
-      preferredSlotId?: string | null;
-      notes?: string;
-      humanConfirmed?: boolean;
-      validatorUrl?: string;
+    const deliveries: Array<{
+      agent_id: string;
+      handle: string;
+      direct_url: string;
+      ok: boolean;
+      status: number;
+      relayed_through_validator: false;
+      peer_response: unknown;
+      error?: string;
+    }> = [];
+
+    for (const peer of issued.members) {
+      if (peer.agent_id === this.agentId) continue;
+      if (!peer.endpoint_url || peer.endpoint_url.endsWith('/v1/mailbox')) {
+        deliveries.push({
+          agent_id: peer.agent_id,
+          handle: peer.handle,
+          direct_url: peer.endpoint_url ?? '',
+          ok: false,
+          status: 0,
+          relayed_through_validator: false,
+          peer_response: null,
+          error: `${peer.handle} has no direct Personal Bridge endpoint configured`,
+        });
+        continue;
+      }
+
+      // Verify peer's self-signed endpoint record if present
+      if (peer.endpoint_record_jwt) {
+        const verifiedRec = await verifyEndpointRecord({
+          recordJwt: peer.endpoint_record_jwt,
+          expectedPublicJwk: peer.public_jwk,
+        });
+        if (verifiedRec.endpoint_url.replace(/\/$/, '') !== peer.endpoint_url.replace(/\/$/, '')) {
+          deliveries.push({
+            agent_id: peer.agent_id,
+            handle: peer.handle,
+            direct_url: peer.endpoint_url,
+            ok: false,
+            status: 0,
+            relayed_through_validator: false,
+            peer_response: null,
+            error: `Endpoint record mismatch for ${peer.handle}`,
+          });
+          continue;
+        }
+      }
+
+      const directUrl = `${peer.endpoint_url.replace(/\/$/, '')}/vouch/circle`;
+      const proofHeader = await signPopProof({
+        privateJwk: this.privateJwk,
+        method: 'POST',
+        url: directUrl,
+        body: rawBody,
+        credentialJwt: issued.credential,
+      });
+
+      try {
+        const res = await this.fetchFn(directUrl, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            [VOUCH_HEADERS.VERSION]: VOUCH_VERSION,
+            [VOUCH_HEADERS.CREDENTIAL]: issued.credential,
+            [VOUCH_HEADERS.PROOF]: proofHeader,
+          },
+          body: rawBody,
+        });
+        const peerBody = await res.json().catch(async () => ({ raw: await res.text().catch(() => '') }));
+        deliveries.push({
+          agent_id: peer.agent_id,
+          handle: peer.handle,
+          direct_url: directUrl,
+          ok: res.ok,
+          status: res.status,
+          relayed_through_validator: false,
+          peer_response: peerBody,
+        });
+      } catch (err) {
+        deliveries.push({
+          agent_id: peer.agent_id,
+          handle: peer.handle,
+          direct_url: directUrl,
+          ok: false,
+          status: 0,
+          relayed_through_validator: false,
+          peer_response: null,
+          error: err instanceof Error ? err.message : 'Peer unreachable',
+        });
+      }
     }
-  ) {
-    return this.validatorRequest<{ ok: boolean; event: Record<string, unknown> }>(
-      options.validatorUrl ?? this.validatorUrl,
-      `/v1/agents/${encodeURIComponent(this.agentId)}/circles/${encodeURIComponent(circleId)}/events/${encodeURIComponent(eventId)}/respond`,
-      {
-        method: 'POST',
-        body: {
-          rsvp: options.rsvp ?? 'yes',
-          available_slot_ids: options.availableSlotIds ?? [],
-          preferred_slot_id: options.preferredSlotId ?? null,
-          notes: options.notes,
-          human_confirmed: options.humanConfirmed ?? false,
-        },
-      }
-    );
-  }
 
-  async confirmGroupEvent(circleId: string, eventId: string, slotId: string, validatorUrl = this.validatorUrl) {
-    return this.validatorRequest<{ ok: boolean; event: Record<string, unknown> }>(
-      validatorUrl,
-      `/v1/agents/${encodeURIComponent(this.agentId)}/circles/${encodeURIComponent(circleId)}/events/${encodeURIComponent(eventId)}/confirm`,
-      {
-        method: 'POST',
-        body: { slot_id: slotId },
-      }
-    );
+    return {
+      circle_id: issued.circle_id,
+      circle_name: issued.circle_name,
+      members: issued.members,
+      relayed_through_validator: false as const,
+      stored_on_validator: false as const,
+      deliveries,
+    };
   }
 }

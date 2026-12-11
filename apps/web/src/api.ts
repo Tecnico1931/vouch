@@ -81,51 +81,13 @@ export interface FederatedPeer {
   last_seen_at: number;
 }
 
-export interface CircleEventSlotTally {
-  id: string;
-  label: string;
-  notes?: string;
-  available_count: number;
-  available_handles: string[];
-  preferred_count: number;
-  is_unanimous: boolean;
-}
-
-export interface CircleEventInfo {
-  id: string;
-  circle_id: string;
-  title: string;
-  description: string | null;
-  location: string | null;
-  budget_note: string | null;
-  created_by_handle: string;
-  status: 'planning' | 'confirmed' | 'cancelled';
-  proposed_slots: CircleEventSlotTally[];
-  best_slot: CircleEventSlotTally | null;
-  confirmed_slot: CircleEventSlotTally | null;
-  active_member_count: number;
-  responded_count: number;
-  human_confirmed_count: number;
-  missing_handles: string[];
-  summary: string;
-  responses: Array<{
-    agent_id: string;
-    handle: string;
-    rsvp: 'yes' | 'maybe' | 'no' | 'pending';
-    available_slot_ids: string[];
-    preferred_slot_id: string | null;
-    notes: string | null;
-    human_confirmed: boolean;
-    updated_at: number;
-  }>;
-  created_at: number;
-}
-
 export interface CircleInfo {
   id: string;
   name: string;
   description: string | null;
   created_at: number;
+  relays_messages?: boolean;
+  stores_events?: boolean;
   my_membership: {
     agent_id: string;
     role: 'owner' | 'member';
@@ -136,17 +98,10 @@ export interface CircleInfo {
     agent_id: string;
     handle: string;
     display_name: string;
+    endpoint_url?: string | null;
     role: string;
     status: string;
     granted_scopes: string[];
-  }>;
-  events: CircleEventInfo[];
-  messages: Array<{
-    id: string;
-    sender_handle: string;
-    action: string;
-    text: string;
-    created_at: number;
   }>;
 }
 
@@ -309,64 +264,11 @@ export const api = {
       body: { agent_id },
     }),
 
-  postCircleMessage: (
-    token: string,
-    circleId: string,
-    payload: { agent_id: string; action: string; text: string }
-  ) =>
-    req(`/v1/circles/${encodeURIComponent(circleId)}/messages`, {
+  demoCircleSimulate: (payload?: { circle_id?: string; title?: string; location?: string; proposed_slots?: string[] }) =>
+    req<Record<string, unknown>>('/v1/demo/circle-simulate', {
       method: 'POST',
-      token,
-      body: payload,
+      body: payload ?? {},
     }),
-
-  createCircleEvent: (
-    token: string,
-    circleId: string,
-    payload: {
-      agent_id: string;
-      title: string;
-      location?: string;
-      description?: string;
-      budget_note?: string;
-      proposed_slots: string[];
-    }
-  ) =>
-    req<{ event: CircleEventInfo }>(`/v1/circles/${encodeURIComponent(circleId)}/events`, {
-      method: 'POST',
-      token,
-      body: payload,
-    }),
-
-  respondCircleEvent: (
-    token: string,
-    circleId: string,
-    eventId: string,
-    payload: {
-      agent_id: string;
-      rsvp: 'yes' | 'maybe' | 'no';
-      available_slot_ids: string[];
-      preferred_slot_id?: string | null;
-      notes?: string;
-      human_confirmed: boolean;
-    }
-  ) =>
-    req<{ event: CircleEventInfo }>(
-      `/v1/circles/${encodeURIComponent(circleId)}/events/${encodeURIComponent(eventId)}/respond`,
-      { method: 'POST', token, body: payload }
-    ),
-
-  confirmCircleEvent: (token: string, circleId: string, eventId: string, payload: { agent_id: string; slot_id: string }) =>
-    req<{ event: CircleEventInfo }>(
-      `/v1/circles/${encodeURIComponent(circleId)}/events/${encodeURIComponent(eventId)}/confirm`,
-      { method: 'POST', token, body: payload }
-    ),
-
-  cancelCircleEvent: (token: string, circleId: string, eventId: string) =>
-    req<{ event: CircleEventInfo }>(
-      `/v1/circles/${encodeURIComponent(circleId)}/events/${encodeURIComponent(eventId)}/cancel`,
-      { method: 'POST', token }
-    ),
 
   demoReset: () => req<{ ok: boolean; message: string }>('/v1/demo/reset', { method: 'POST' }),
 

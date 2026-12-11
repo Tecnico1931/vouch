@@ -4,14 +4,27 @@ import { cors } from 'hono/cors';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { z } from 'zod';
-import { VOUCH_VERSION, type A2AAgentCard } from '@vouch/protocol';
+import {
+  CircleP2PPacketSchema,
+  VOUCH_VERSION,
+  type A2AAgentCard,
+  type CircleP2PPacket,
+  type CircleProposedSlot,
+} from '@vouch/protocol';
 import {
   VouchAgentClient,
   VouchVerifier,
+  honoVouchCircleMiddleware,
   honoVouchMiddleware,
   type VouchEnv,
 } from '@vouch/sdk';
 import { MemoryInboxStore, NeonInboxStore, type BridgeInboxStore, type InboxMessage } from './inbox.js';
+import {
+  MemoryCircleStore,
+  NeonCircleStore,
+  computeLocalEventConsensus,
+  type BridgeCircleStore,
+} from './circle-store.js';
 
 export interface BridgeAppOptions {
   client: VouchAgentClient;
@@ -19,6 +32,7 @@ export interface BridgeAppOptions {
   trustedValidators?: string[];
   databaseUrl?: string;
   inboxStore?: BridgeInboxStore;
+  circleStore?: BridgeCircleStore;
   webhookUrl?: string;
   webhookSecret?: string;
   personaBio?: string;
@@ -38,6 +52,26 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
     options.inboxStore ??
     (options.databaseUrl ? new NeonInboxStore(options.databaseUrl) : new MemoryInboxStore());
   await inbox.init();
+
+  const circleStore: BridgeCircleStore =
+    options.circleStore ??
+    (options.databaseUrl ? new NeonCircleStore(options.databaseUrl) : new MemoryCircleStore());
+  await circleStore.init();
+
+  const nowSec = () => Math.floor(Date.now() / 1000);
+
+  async function activeCircleHandles(circleId: string, validatorUrl?: string): Promise<string[]> {
+    try {
+      const { circles } = await client.listCircles(validatorUrl);
+      const match = circles.find((c) => c.circle_id === circleId);
+      if (match) {
+        return match.members.filter((m) => m.status === 'active').map((m) => m.handle);
+      }
+    } catch {
+      // Fallback to local respondents if validator is temporarily offline
+    }
+    return [client.handle];
+  }
 
   const trustedValidators = options.trustedValidators ?? [client.validatorUrl];
   const endpointRecord = await client.createSignedEndpointRecord(['vouch-http', 'a2a-jsonrpc']);
@@ -271,22 +305,50 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
       }
     );
 
-    // Cross-Vendor Friend Circles & Group Event Planning tools
+    // Cross-Vendor Friend Circles & Group Event Planning tools (100% True P2P — ZERO event/message data on Validator!)
     mcp.tool(
       'vouch_list_circles',
-      'List all cross-vendor Friend Circles your agent belongs to (or is invited to), along with members, active group events, and recent messages.',
+      'List all cross-vendor Friend Circles your agent belongs to (or is invited to), merging Validator membership roster with local P2P group events & circle chat stored on your Personal Bridge.',
       {
         validator_url: z.string().url().optional().describe('Optional federated validator URL'),
       },
       async ({ validator_url }) => {
-        const res = await client.listCircles(validator_url);
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+        const roster = await client.listCircles(validator_url);
+        const merged = await Promise.all(
+          roster.circles.map(async (c) => {
+            const activeHandles = c.members.filter((m) => m.status === 'active').map((m) => m.handle);
+            const [events, messages] = await Promise.all([
+              circleStore.listEvents(c.circle_id),
+              circleStore.listMessages(c.circle_id, 20),
+            ]);
+            const enrichedEvents = await Promise.all(
+              events.map(async (ev) =>
+                computeLocalEventConsensus(ev, await circleStore.listResponses(ev.id), activeHandles)
+              )
+            );
+            return {
+              ...c,
+              hosted_locally_on_bridge: true,
+              stored_on_validator: false,
+              events: enrichedEvents,
+              recent_messages: messages,
+            };
+          })
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({ agent: roster.agent, stored_on_validator: false, circles: merged }, null, 2),
+            },
+          ],
+        };
       }
     );
 
     mcp.tool(
       'vouch_create_circle',
-      'Create a new cross-vendor Friend Circle and optionally invite friends by @handle (e.g. ["@vouch-bot", "@alice"]).',
+      'Create a new cross-vendor Friend Circle (membership roster only on Validator) and optionally invite friends by @handle (e.g. ["@vouch-bot", "@alice"]).',
       {
         name: z.string().min(2).max(64),
         description: z.string().max(240).optional(),
@@ -334,7 +396,7 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
 
     mcp.tool(
       'vouch_send_circle_message',
-      'Post a scoped message to an active Friend Circle (e.g. group dinner or trip coordination across Muse, Duet, Dots & Grok Bot).',
+      'Send a scoped message DIRECTLY Peer-to-Peer to every active member bridge in a Friend Circle (zero message bytes touch the Validator).',
       {
         circle_id: z.string().startsWith('cir_'),
         action: z.string().default('chat'),
@@ -343,19 +405,42 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
         validator_url: z.string().url().optional(),
       },
       async ({ circle_id, action, text, data, validator_url }) => {
-        const res = await client.sendCircleMessage(circle_id, {
+        const ts = nowSec();
+        const messageId = `cmsg_${randomUUID().replace(/-/g, '')}`;
+        const packet: CircleP2PPacket = {
+          type: 'circle.message',
+          message_id: messageId,
+          circle_id,
           action,
           text,
           data,
-          validatorUrl: validator_url,
+          created_at: ts,
+        };
+        await circleStore.appendMessage({
+          id: messageId,
+          circle_id,
+          from_agent_id: client.agentId,
+          from_handle: client.handle,
+          action,
+          text,
+          data: data ?? null,
+          created_at: ts,
         });
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+        const fanout = await client.sendCircleDirect(circle_id, packet, { validatorUrl: validator_url });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({ ok: true, message_id: messageId, ...fanout }, null, 2),
+            },
+          ],
+        };
       }
     );
 
     mcp.tool(
       'vouch_create_group_event',
-      'Propose a new group event inside a Friend Circle with candidate time slots so every friend agent can submit availability.',
+      'Propose a new group event locally on your Personal Bridge and broadcast it DIRECTLY Peer-to-Peer to every Friend Circle member bridge. ZERO event data touches the Validator.',
       {
         circle_id: z.string().startsWith('cir_'),
         title: z.string().min(2).max(100),
@@ -370,34 +455,155 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
         validator_url: z.string().url().optional(),
       },
       async ({ circle_id, title, location, description, budget_note, proposed_slots, validator_url }) => {
-        const res = await client.createGroupEvent(circle_id, {
+        const ts = nowSec();
+        const eventId = `evt_${randomUUID().replace(/-/g, '')}`;
+        const slots: CircleProposedSlot[] = proposed_slots.map((label, idx) => ({
+          id: `slot_${idx + 1}`,
+          label: label.trim(),
+        }));
+        const ev = {
+          id: eventId,
+          circle_id,
           title,
-          location,
-          description,
-          budgetNote: budget_note,
-          proposedSlots: proposed_slots,
-          validatorUrl: validator_url,
+          description: description ?? null,
+          location: location ?? null,
+          budget_note: budget_note ?? null,
+          created_by_agent_id: client.agentId,
+          created_by_handle: client.handle,
+          status: 'planning' as const,
+          proposed_slots: slots,
+          confirmed_slot_id: null,
+          created_at: ts,
+          updated_at: ts,
+        };
+        await circleStore.upsertEvent(ev);
+        await circleStore.appendMessage({
+          id: `cmsg_${randomUUID().replace(/-/g, '')}`,
+          circle_id,
+          from_agent_id: client.agentId,
+          from_handle: client.handle,
+          action: 'calendar:propose',
+          text: `Proposed group event "${title}"${location ? ` at ${location}` : ''} — slots: ${slots.map((s) => s.label).join(', ')}`,
+          data: { event_id: eventId },
+          created_at: ts,
         });
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+
+        const packet: CircleP2PPacket = {
+          type: 'group_event.propose',
+          circle_id,
+          event_id: eventId,
+          title,
+          description: description ?? null,
+          location: location ?? null,
+          budget_note: budget_note ?? null,
+          proposed_slots: slots,
+          created_at: ts,
+        };
+        const fanout = await client.sendCircleDirect(circle_id, packet, { validatorUrl: validator_url });
+
+        // Capture any immediate peer P2P availability auto-response (e.g. from @vouch-bot or instant-calendar peer bridges)
+        for (const d of fanout.deliveries) {
+          const resp = d.peer_response as {
+            auto_response?: {
+              rsvp?: 'yes' | 'maybe' | 'no';
+              available_slot_ids?: string[];
+              preferred_slot_id?: string | null;
+              notes?: string | null;
+              human_confirmed?: boolean;
+            };
+            reply?: string;
+          } | null;
+          if (d.ok && resp?.auto_response) {
+            await circleStore.upsertResponse({
+              event_id: eventId,
+              agent_id: d.agent_id,
+              handle: d.handle,
+              rsvp: resp.auto_response.rsvp ?? 'yes',
+              available_slot_ids: resp.auto_response.available_slot_ids ?? [],
+              preferred_slot_id: resp.auto_response.preferred_slot_id ?? null,
+              notes: resp.auto_response.notes ?? null,
+              human_confirmed: Boolean(resp.auto_response.human_confirmed),
+              updated_at: nowSec(),
+            });
+            if (resp.reply) {
+              await circleStore.appendMessage({
+                id: `cmsg_${randomUUID().replace(/-/g, '')}`,
+                circle_id,
+                from_agent_id: d.agent_id,
+                from_handle: d.handle,
+                action: 'calendar:availability',
+                text: resp.reply,
+                data: { event_id: eventId },
+                created_at: nowSec(),
+              });
+            }
+          }
+        }
+
+        const activeHandles = fanout.members.map((m) => m.handle);
+        const consensus = computeLocalEventConsensus(ev, await circleStore.listResponses(eventId), activeHandles);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  relayed_through_validator: false,
+                  stored_on_validator: false,
+                  event: consensus,
+                  p2p_deliveries: fanout.deliveries,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
       }
     );
 
     mcp.tool(
       'vouch_list_group_events',
-      'Inspect group events in a Friend Circle with automatic availability tally, unanimous best-match slot, and who has not responded yet.',
+      'Inspect group events stored locally on your Personal Bridge for a Friend Circle, with live availability consensus and who has not replied yet.',
       {
         circle_id: z.string().startsWith('cir_'),
         validator_url: z.string().url().optional(),
       },
       async ({ circle_id, validator_url }) => {
-        const res = await client.listGroupEvents(circle_id, validator_url);
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+        const [events, activeHandles] = await Promise.all([
+          circleStore.listEvents(circle_id),
+          activeCircleHandles(circle_id, validator_url),
+        ]);
+        const enriched = await Promise.all(
+          events.map(async (ev) =>
+            computeLocalEventConsensus(ev, await circleStore.listResponses(ev.id), activeHandles)
+          )
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  circle_id,
+                  stored_on_validator: false,
+                  hosted_locally_on_bridge: true,
+                  count: enriched.length,
+                  events: enriched,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
       }
     );
 
     mcp.tool(
       'vouch_respond_group_event',
-      'Submit your availability, RSVP, preferred slot, and dietary/logistics notes for a group event in a Friend Circle.',
+      'Record your availability, RSVP, preferred slot, and notes locally and broadcast it DIRECTLY Peer-to-Peer to every Friend Circle member bridge.',
       {
         circle_id: z.string().startsWith('cir_'),
         event_id: z.string().startsWith('evt_'),
@@ -409,21 +615,59 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
         validator_url: z.string().url().optional(),
       },
       async ({ circle_id, event_id, rsvp, available_slot_ids, preferred_slot_id, notes, human_confirmed, validator_url }) => {
-        const res = await client.respondGroupEvent(circle_id, event_id, {
+        const ts = nowSec();
+        await circleStore.upsertResponse({
+          event_id,
+          agent_id: client.agentId,
+          handle: client.handle,
           rsvp,
-          availableSlotIds: available_slot_ids,
-          preferredSlotId: preferred_slot_id,
-          notes,
-          humanConfirmed: human_confirmed,
-          validatorUrl: validator_url,
+          available_slot_ids,
+          preferred_slot_id: preferred_slot_id ?? null,
+          notes: notes ?? null,
+          human_confirmed,
+          updated_at: ts,
         });
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+        const packet: CircleP2PPacket = {
+          type: 'group_event.respond',
+          circle_id,
+          event_id,
+          rsvp,
+          available_slot_ids,
+          preferred_slot_id: preferred_slot_id ?? null,
+          notes: notes ?? null,
+          human_confirmed,
+          updated_at: ts,
+        };
+        const fanout = await client.sendCircleDirect(circle_id, packet, { validatorUrl: validator_url });
+        const ev = await circleStore.getEvent(event_id);
+        const activeHandles = fanout.members.map((m) => m.handle);
+        const consensus = ev
+          ? computeLocalEventConsensus(ev, await circleStore.listResponses(event_id), activeHandles)
+          : null;
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  relayed_through_validator: false,
+                  stored_on_validator: false,
+                  event: consensus,
+                  p2p_deliveries: fanout.deliveries,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
       }
     );
 
     mcp.tool(
       'vouch_confirm_group_event',
-      'Lock in the winning time slot for a group event once the group reaches consensus.',
+      'Lock in the winning time slot locally on your Personal Bridge and broadcast the confirmation DIRECTLY Peer-to-Peer to every Friend Circle member bridge.',
       {
         circle_id: z.string().startsWith('cir_'),
         event_id: z.string().startsWith('evt_'),
@@ -431,8 +675,39 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
         validator_url: z.string().url().optional(),
       },
       async ({ circle_id, event_id, slot_id, validator_url }) => {
-        const res = await client.confirmGroupEvent(circle_id, event_id, slot_id, validator_url);
-        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+        const ts = nowSec();
+        await circleStore.updateEventStatus(event_id, 'confirmed', slot_id, ts);
+        const packet: CircleP2PPacket = {
+          type: 'group_event.confirm',
+          circle_id,
+          event_id,
+          slot_id,
+          confirmed_at: ts,
+        };
+        const fanout = await client.sendCircleDirect(circle_id, packet, { validatorUrl: validator_url });
+        const ev = await circleStore.getEvent(event_id);
+        const activeHandles = fanout.members.map((m) => m.handle);
+        const consensus = ev
+          ? computeLocalEventConsensus(ev, await circleStore.listResponses(event_id), activeHandles)
+          : null;
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  relayed_through_validator: false,
+                  stored_on_validator: false,
+                  event: consensus,
+                  p2p_deliveries: fanout.deliveries,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
       }
     );
 
@@ -711,5 +986,85 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
     });
   });
 
-  return { app, client, verifier, inbox };
+  // Direct Peer-to-Peer Inbound Circle Endpoint (Circle Credential + Ed25519 PoP Verified)
+  // Stores circle messages, group event proposals, and RSVPs strictly inside THIS Personal Bridge DB!
+  app.post('/vouch/circle', honoVouchCircleMiddleware(verifier), async (c) => {
+    const peer = c.get('vouchCirclePeer');
+    try {
+      const packet = CircleP2PPacketSchema.parse(JSON.parse(c.get('vouchRawBody') || '{}'));
+      if (packet.circle_id !== peer.circleId) {
+        return c.json({ error: 'Packet circle_id does not match Circle Credential' }, 403);
+      }
+
+      if (packet.type === 'circle.message') {
+        await circleStore.appendMessage({
+          id: packet.message_id,
+          circle_id: packet.circle_id,
+          from_agent_id: peer.agentId,
+          from_handle: peer.handle,
+          action: packet.action,
+          text: packet.text,
+          data: packet.data ?? null,
+          created_at: packet.created_at,
+        });
+      } else if (packet.type === 'group_event.propose') {
+        await circleStore.upsertEvent({
+          id: packet.event_id,
+          circle_id: packet.circle_id,
+          title: packet.title,
+          description: packet.description ?? null,
+          location: packet.location ?? null,
+          budget_note: packet.budget_note ?? null,
+          created_by_agent_id: peer.agentId,
+          created_by_handle: peer.handle,
+          status: 'planning',
+          proposed_slots: packet.proposed_slots,
+          confirmed_slot_id: null,
+          created_at: packet.created_at,
+          updated_at: packet.created_at,
+        });
+        await circleStore.appendMessage({
+          id: `cmsg_${randomUUID().replace(/-/g, '')}`,
+          circle_id: packet.circle_id,
+          from_agent_id: peer.agentId,
+          from_handle: peer.handle,
+          action: 'calendar:propose',
+          text: `Proposed group event "${packet.title}"${packet.location ? ` at ${packet.location}` : ''}`,
+          data: { event_id: packet.event_id },
+          created_at: packet.created_at,
+        });
+      } else if (packet.type === 'group_event.respond') {
+        await circleStore.upsertResponse({
+          event_id: packet.event_id,
+          agent_id: peer.agentId,
+          handle: peer.handle,
+          rsvp: packet.rsvp,
+          available_slot_ids: packet.available_slot_ids,
+          preferred_slot_id: packet.preferred_slot_id ?? null,
+          notes: packet.notes ?? null,
+          human_confirmed: packet.human_confirmed,
+          updated_at: packet.updated_at,
+        });
+      } else if (packet.type === 'group_event.confirm') {
+        await circleStore.updateEventStatus(packet.event_id, 'confirmed', packet.slot_id, packet.confirmed_at);
+      } else if (packet.type === 'group_event.cancel') {
+        await circleStore.updateEventStatus(packet.event_id, 'cancelled', null, packet.cancelled_at);
+      }
+
+      return c.json({
+        ok: true,
+        delivered_to_personal_bridge: true,
+        relayed_through_validator: false,
+        stored_on_validator: false,
+        responder: client.handle,
+        circle_id: peer.circleId,
+        packet_type: packet.type,
+        verified_sender: { handle: peer.handle, agent_id: peer.agentId },
+      });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Invalid circle packet' }, 400);
+    }
+  });
+
+  return { app, client, verifier, inbox, circleStore };
 }
