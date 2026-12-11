@@ -11,6 +11,8 @@ import type {
   AgentRow,
   AuditEventRow,
   BlindMailboxRow,
+  CircleEventResponseRow,
+  CircleEventRow,
   CircleMemberRow,
   CircleMessageRow,
   CircleRow,
@@ -111,6 +113,19 @@ export interface ValidatorStore {
   listCirclesForAgentIds(agentIds: string[]): Promise<CircleRow[]>;
   insertCircleMessage(row: CircleMessageRow): Promise<void>;
   listCircleMessages(circleId: string, limit: number): Promise<CircleMessageRow[]>;
+
+  // Group Event Planning inside Friend Circles
+  createCircleEvent(row: CircleEventRow): Promise<void>;
+  getCircleEventById(eventId: string): Promise<CircleEventRow | undefined>;
+  listCircleEvents(circleId: string): Promise<CircleEventRow[]>;
+  updateCircleEventStatus(
+    eventId: string,
+    status: 'planning' | 'confirmed' | 'cancelled',
+    confirmedSlotId: string | null,
+    ts: number
+  ): Promise<void>;
+  upsertCircleEventResponse(row: CircleEventResponseRow): Promise<void>;
+  listCircleEventResponses(eventId: string): Promise<CircleEventResponseRow[]>;
 }
 
 // ============================================================================
@@ -305,6 +320,37 @@ export class SqliteValidatorStore implements ValidatorStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_circle_msgs ON circle_messages(circle_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS circle_events (
+        id TEXT PRIMARY KEY,
+        circle_id TEXT NOT NULL REFERENCES circles(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        description TEXT,
+        location TEXT,
+        budget_note TEXT,
+        created_by_agent_id TEXT NOT NULL,
+        created_by_handle TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('planning', 'confirmed', 'cancelled')),
+        proposed_slots_json TEXT NOT NULL,
+        confirmed_slot_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_circle_events ON circle_events(circle_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS circle_event_responses (
+        event_id TEXT NOT NULL REFERENCES circle_events(id) ON DELETE CASCADE,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        handle TEXT NOT NULL,
+        rsvp TEXT NOT NULL CHECK (rsvp IN ('yes', 'maybe', 'no', 'pending')),
+        available_slot_ids_json TEXT NOT NULL,
+        preferred_slot_id TEXT,
+        notes TEXT,
+        human_confirmed INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (event_id, agent_id)
+      );
     `);
   }
 
@@ -840,6 +886,90 @@ export class SqliteValidatorStore implements ValidatorStore {
       .prepare('SELECT * FROM circle_messages WHERE circle_id = ? ORDER BY created_at DESC LIMIT ?')
       .all(circleId, limit) as unknown as CircleMessageRow[];
   }
+
+  async createCircleEvent(row: CircleEventRow) {
+    this.db
+      .prepare(
+        `INSERT INTO circle_events (
+          id, circle_id, title, description, location, budget_note,
+          created_by_agent_id, created_by_handle, status, proposed_slots_json,
+          confirmed_slot_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        row.id,
+        row.circle_id,
+        row.title,
+        row.description,
+        row.location,
+        row.budget_note,
+        row.created_by_agent_id,
+        row.created_by_handle,
+        row.status,
+        row.proposed_slots_json,
+        row.confirmed_slot_id,
+        row.created_at,
+        row.updated_at
+      );
+  }
+
+  async getCircleEventById(eventId: string) {
+    return this.db
+      .prepare('SELECT * FROM circle_events WHERE id = ?')
+      .get(eventId) as unknown as CircleEventRow | undefined;
+  }
+
+  async listCircleEvents(circleId: string) {
+    return this.db
+      .prepare('SELECT * FROM circle_events WHERE circle_id = ? ORDER BY created_at DESC')
+      .all(circleId) as unknown as CircleEventRow[];
+  }
+
+  async updateCircleEventStatus(
+    eventId: string,
+    status: 'planning' | 'confirmed' | 'cancelled',
+    confirmedSlotId: string | null,
+    ts: number
+  ) {
+    this.db
+      .prepare('UPDATE circle_events SET status = ?, confirmed_slot_id = ?, updated_at = ? WHERE id = ?')
+      .run(status, confirmedSlotId, ts, eventId);
+  }
+
+  async upsertCircleEventResponse(row: CircleEventResponseRow) {
+    this.db
+      .prepare(
+        `INSERT INTO circle_event_responses (
+          event_id, agent_id, handle, rsvp, available_slot_ids_json,
+          preferred_slot_id, notes, human_confirmed, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(event_id, agent_id) DO UPDATE SET
+          handle = excluded.handle,
+          rsvp = excluded.rsvp,
+          available_slot_ids_json = excluded.available_slot_ids_json,
+          preferred_slot_id = excluded.preferred_slot_id,
+          notes = excluded.notes,
+          human_confirmed = excluded.human_confirmed,
+          updated_at = excluded.updated_at`
+      )
+      .run(
+        row.event_id,
+        row.agent_id,
+        row.handle,
+        row.rsvp,
+        row.available_slot_ids_json,
+        row.preferred_slot_id,
+        row.notes,
+        row.human_confirmed,
+        row.updated_at
+      );
+  }
+
+  async listCircleEventResponses(eventId: string) {
+    return this.db
+      .prepare('SELECT * FROM circle_event_responses WHERE event_id = ? ORDER BY updated_at ASC')
+      .all(eventId) as unknown as CircleEventResponseRow[];
+  }
 }
 
 // ============================================================================
@@ -1112,6 +1242,38 @@ export class NeonValidatorStore implements ValidatorStore {
       )
     `;
     await sql`CREATE INDEX IF NOT EXISTS idx_circle_msgs ON circle_messages(circle_id, created_at DESC)`;
+    await sql`
+      CREATE TABLE IF NOT EXISTS circle_events (
+        id TEXT PRIMARY KEY,
+        circle_id TEXT NOT NULL REFERENCES circles(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        description TEXT,
+        location TEXT,
+        budget_note TEXT,
+        created_by_agent_id TEXT NOT NULL,
+        created_by_handle TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('planning', 'confirmed', 'cancelled')),
+        proposed_slots_json TEXT NOT NULL,
+        confirmed_slot_id TEXT,
+        created_at BIGINT NOT NULL,
+        updated_at BIGINT NOT NULL
+      )
+    `;
+    await sql`CREATE INDEX IF NOT EXISTS idx_circle_events ON circle_events(circle_id, created_at DESC)`;
+    await sql`
+      CREATE TABLE IF NOT EXISTS circle_event_responses (
+        event_id TEXT NOT NULL REFERENCES circle_events(id) ON DELETE CASCADE,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        handle TEXT NOT NULL,
+        rsvp TEXT NOT NULL CHECK (rsvp IN ('yes', 'maybe', 'no', 'pending')),
+        available_slot_ids_json TEXT NOT NULL,
+        preferred_slot_id TEXT,
+        notes TEXT,
+        human_confirmed INTEGER NOT NULL DEFAULT 0,
+        updated_at BIGINT NOT NULL,
+        PRIMARY KEY (event_id, agent_id)
+      )
+    `;
   }
 
   close(): void {
@@ -1683,6 +1845,114 @@ export class NeonValidatorStore implements ValidatorStore {
       text: String(r.text),
       data_json: r.data_json === null ? null : String(r.data_json),
       created_at: toNum(r.created_at),
+    }));
+  }
+
+  async createCircleEvent(row: CircleEventRow) {
+    await this.getSql()`
+      INSERT INTO circle_events (
+        id, circle_id, title, description, location, budget_note,
+        created_by_agent_id, created_by_handle, status, proposed_slots_json,
+        confirmed_slot_id, created_at, updated_at
+      ) VALUES (
+        ${row.id}, ${row.circle_id}, ${row.title}, ${row.description}, ${row.location}, ${row.budget_note},
+        ${row.created_by_agent_id}, ${row.created_by_handle}, ${row.status}, ${row.proposed_slots_json},
+        ${row.confirmed_slot_id}, ${row.created_at}, ${row.updated_at}
+      )
+    `;
+  }
+
+  async getCircleEventById(eventId: string) {
+    const rows = (await this.getSql()`SELECT * FROM circle_events WHERE id = ${eventId}`) as Array<
+      Record<string, unknown>
+    >;
+    const r = rows[0];
+    if (!r) return undefined;
+    return {
+      id: String(r.id),
+      circle_id: String(r.circle_id),
+      title: String(r.title),
+      description: r.description === null ? null : String(r.description),
+      location: r.location === null ? null : String(r.location),
+      budget_note: r.budget_note === null ? null : String(r.budget_note),
+      created_by_agent_id: String(r.created_by_agent_id),
+      created_by_handle: String(r.created_by_handle),
+      status: String(r.status) as CircleEventRow['status'],
+      proposed_slots_json: String(r.proposed_slots_json),
+      confirmed_slot_id: r.confirmed_slot_id === null ? null : String(r.confirmed_slot_id),
+      created_at: toNum(r.created_at),
+      updated_at: toNum(r.updated_at),
+    };
+  }
+
+  async listCircleEvents(circleId: string) {
+    const rows = (await this.getSql()`
+      SELECT * FROM circle_events WHERE circle_id = ${circleId} ORDER BY created_at DESC
+    `) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      circle_id: String(r.circle_id),
+      title: String(r.title),
+      description: r.description === null ? null : String(r.description),
+      location: r.location === null ? null : String(r.location),
+      budget_note: r.budget_note === null ? null : String(r.budget_note),
+      created_by_agent_id: String(r.created_by_agent_id),
+      created_by_handle: String(r.created_by_handle),
+      status: String(r.status) as CircleEventRow['status'],
+      proposed_slots_json: String(r.proposed_slots_json),
+      confirmed_slot_id: r.confirmed_slot_id === null ? null : String(r.confirmed_slot_id),
+      created_at: toNum(r.created_at),
+      updated_at: toNum(r.updated_at),
+    }));
+  }
+
+  async updateCircleEventStatus(
+    eventId: string,
+    status: 'planning' | 'confirmed' | 'cancelled',
+    confirmedSlotId: string | null,
+    ts: number
+  ) {
+    await this.getSql()`
+      UPDATE circle_events
+      SET status = ${status}, confirmed_slot_id = ${confirmedSlotId}, updated_at = ${ts}
+      WHERE id = ${eventId}
+    `;
+  }
+
+  async upsertCircleEventResponse(row: CircleEventResponseRow) {
+    await this.getSql()`
+      INSERT INTO circle_event_responses (
+        event_id, agent_id, handle, rsvp, available_slot_ids_json,
+        preferred_slot_id, notes, human_confirmed, updated_at
+      ) VALUES (
+        ${row.event_id}, ${row.agent_id}, ${row.handle}, ${row.rsvp}, ${row.available_slot_ids_json},
+        ${row.preferred_slot_id}, ${row.notes}, ${row.human_confirmed}, ${row.updated_at}
+      )
+      ON CONFLICT (event_id, agent_id) DO UPDATE SET
+        handle = EXCLUDED.handle,
+        rsvp = EXCLUDED.rsvp,
+        available_slot_ids_json = EXCLUDED.available_slot_ids_json,
+        preferred_slot_id = EXCLUDED.preferred_slot_id,
+        notes = EXCLUDED.notes,
+        human_confirmed = EXCLUDED.human_confirmed,
+        updated_at = EXCLUDED.updated_at
+    `;
+  }
+
+  async listCircleEventResponses(eventId: string) {
+    const rows = (await this.getSql()`
+      SELECT * FROM circle_event_responses WHERE event_id = ${eventId} ORDER BY updated_at ASC
+    `) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      event_id: String(r.event_id),
+      agent_id: String(r.agent_id),
+      handle: String(r.handle),
+      rsvp: String(r.rsvp) as CircleEventResponseRow['rsvp'],
+      available_slot_ids_json: String(r.available_slot_ids_json),
+      preferred_slot_id: r.preferred_slot_id === null ? null : String(r.preferred_slot_id),
+      notes: r.notes === null ? null : String(r.notes),
+      human_confirmed: toNum(r.human_confirmed),
+      updated_at: toNum(r.updated_at),
     }));
   }
 }

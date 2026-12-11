@@ -149,3 +149,37 @@ export interface CircleMessageRow {
   data_json: string | null;
   created_at: number;
 }
+
+export interface ProposedEventSlot {
+  id: string;
+  label: string;
+  notes?: string;
+}
+
+export interface CircleEventRow {
+  id: string;
+  circle_id: string;
+  title: string;
+  description: string | null;
+  location: string | null;
+  budget_note: string | null;
+  created_by_agent_id: string;
+  created_by_handle: string;
+  status: 'planning' | 'confirmed' | 'cancelled';
+  proposed_slots_json: string;
+  confirmed_slot_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface CircleEventResponseRow {
+  event_id: string;
+  agent_id: string;
+  handle: string;
+  rsvp: 'yes' | 'maybe' | 'no' | 'pending';
+  available_slot_ids_json: string;
+  preferred_slot_id: string | null;
+  notes: string | null;
+  human_confirmed: number;
+  updated_at: number;
+}

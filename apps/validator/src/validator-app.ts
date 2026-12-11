@@ -33,7 +33,16 @@ import {
   type X25519PrivateJwk,
   type X25519PublicJwk,
 } from '@vouch/protocol';
-import type { AgentRow, FriendCodeRow, FriendshipRow, OwnerRow, ValidatorSigningKey } from './db.js';
+import type {
+  AgentRow,
+  CircleEventRow,
+  CircleMemberRow,
+  FriendCodeRow,
+  FriendshipRow,
+  OwnerRow,
+  ProposedEventSlot,
+  ValidatorSigningKey,
+} from './db.js';
 import { createRateLimiter, decryptSecretAtRest, encryptSecretAtRest } from './security.js';
 import { NeonValidatorStore, SqliteValidatorStore, type ValidatorStore } from './storage.js';
 
@@ -408,6 +417,90 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
         // ignore race
       }
     }
+
+    // Also pre-seed a sample Friend Circle ("Friday Dinner Crew") + live Group Event so visitors can test Group Event Planning immediately!
+    const aliceCircles = await store.listCirclesForAgentIds([alice.agent.id]);
+    let sampleCircle = aliceCircles.find((c) => c.name === 'Friday Dinner Crew');
+    if (!sampleCircle) {
+      const cid = 'cir_demo_friday_dinner';
+      const ts = nowSec();
+      try {
+        await store.createCircle({
+          id: cid,
+          name: 'Friday Dinner Crew',
+          description: 'Sample cross-vendor friend group (Alice + Bob) for testing AI event planning!',
+          created_by_owner_id: alice.owner.id,
+          created_at: ts,
+        });
+        await store.upsertCircleMember({
+          circle_id: cid,
+          agent_id: alice.agent.id,
+          role: 'owner',
+          status: 'active',
+          granted_scopes_json: JSON.stringify(['chat', 'calendar:availability', 'calendar:propose']),
+          invited_by: null,
+          joined_at: ts,
+          updated_at: ts,
+        });
+        await store.upsertCircleMember({
+          circle_id: cid,
+          agent_id: bob.agent.id,
+          role: 'member',
+          status: 'active',
+          granted_scopes_json: JSON.stringify(['chat', 'calendar:availability', 'calendar:propose']),
+          invited_by: alice.agent.id,
+          joined_at: ts,
+          updated_at: ts,
+        });
+        sampleCircle = (await store.getCircleById(cid))!;
+      } catch {
+        sampleCircle = await store.getCircleById(cid);
+      }
+    }
+
+    if (sampleCircle) {
+      const existingEvents = await store.listCircleEvents(sampleCircle.id);
+      if (existingEvents.length === 0) {
+        const eid = 'evt_demo_sushi_night';
+        const ts = nowSec();
+        const slots: ProposedEventSlot[] = [
+          { id: 'slot_1', label: 'Friday 7:00 PM', notes: 'Early seating' },
+          { id: 'slot_2', label: 'Friday 8:00 PM', notes: 'Main dinner slot' },
+          { id: 'slot_3', label: 'Saturday 6:30 PM', notes: 'Backup weekend option' },
+        ];
+        try {
+          await store.createCircleEvent({
+            id: eid,
+            circle_id: sampleCircle.id,
+            title: 'Sushi Night in SoHo',
+            description: 'Agents coordinate a dinner time everyone can make before humans confirm.',
+            location: 'Blue Ribbon Sushi, SoHo',
+            budget_note: '~$65/person',
+            created_by_agent_id: bob.agent.id,
+            created_by_handle: bob.agent.handle,
+            status: 'planning',
+            proposed_slots_json: JSON.stringify(slots),
+            confirmed_slot_id: null,
+            created_at: ts,
+            updated_at: ts,
+          });
+          await store.upsertCircleEventResponse({
+            event_id: eid,
+            agent_id: bob.agent.id,
+            handle: bob.agent.handle,
+            rsvp: 'yes',
+            available_slot_ids_json: JSON.stringify(['slot_2', 'slot_3']),
+            preferred_slot_id: 'slot_2',
+            notes: 'Free after 7:30 PM Friday — no shellfish allergy!',
+            human_confirmed: 1,
+            updated_at: ts,
+          });
+        } catch {
+          // ignore race
+        }
+      }
+    }
+
     return { alice, bob };
   }
 
@@ -466,6 +559,104 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
         reply: `Verified hello from @vouch-bot to ${params.senderHandle}! Received "${params.text}" with scopes [${params.scopes.join(', ')}]. Try action "calendar:availability" for mock slots or "files:share" to verify 403 scope blocking!`,
       },
     };
+  }
+
+  async function enrichCircleEvent(event: CircleEventRow, members: CircleMemberRow[]) {
+    const activeMembers = members.filter((m) => m.status === 'active');
+    const slots = parseJson<ProposedEventSlot[]>(event.proposed_slots_json);
+    const responses = await store.listCircleEventResponses(event.id);
+    const responseByAgent = new Map(responses.map((r) => [r.agent_id, r]));
+
+    const memberHandles = await Promise.all(
+      activeMembers.map(async (m) => {
+        const a = await store.getAgentById(m.agent_id);
+        return { agent_id: m.agent_id, handle: a?.handle ?? m.agent_id };
+      })
+    );
+    const missingHandles = memberHandles
+      .filter((m) => !responseByAgent.has(m.agent_id))
+      .map((m) => m.handle);
+
+    const slotTally = slots.map((slot) => {
+      const availableHandles: string[] = [];
+      let preferredCount = 0;
+      for (const r of responses) {
+        if (r.rsvp === 'no') continue;
+        const avail = parseJson<string[]>(r.available_slot_ids_json);
+        if (avail.includes(slot.id)) {
+          availableHandles.push(r.handle);
+        }
+        if (r.preferred_slot_id === slot.id) {
+          preferredCount += 1;
+        }
+      }
+      return {
+        ...slot,
+        available_count: availableHandles.length,
+        available_handles: availableHandles,
+        preferred_count: preferredCount,
+        is_unanimous: activeMembers.length > 0 && availableHandles.length === activeMembers.length,
+      };
+    });
+
+    const sortedSlots = [...slotTally].sort(
+      (a, b) => b.available_count - a.available_count || b.preferred_count - a.preferred_count
+    );
+    const bestSlot = sortedSlots[0] && sortedSlots[0].available_count > 0 ? sortedSlots[0] : null;
+    const confirmedSlot = event.confirmed_slot_id
+      ? slotTally.find((s) => s.id === event.confirmed_slot_id) ?? null
+      : null;
+
+    const humanConfirmedCount = responses.filter((r) => r.human_confirmed === 1 && r.rsvp !== 'no').length;
+    const summary =
+      event.status === 'confirmed' && confirmedSlot
+        ? `Confirmed for ${confirmedSlot.label} (${confirmedSlot.available_count}/${activeMembers.length} available)`
+        : event.status === 'cancelled'
+          ? 'Event cancelled'
+          : bestSlot
+            ? `${responses.length}/${activeMembers.length} responded · Best match: ${bestSlot.label} (${bestSlot.available_count}/${activeMembers.length}${bestSlot.is_unanimous ? ' unanimous!' : ''})${missingHandles.length ? ` · Waiting on ${missingHandles.join(', ')}` : ''}`
+            : `Waiting for availability from ${missingHandles.join(', ') || 'group members'}`;
+
+    return {
+      id: event.id,
+      circle_id: event.circle_id,
+      title: event.title,
+      description: event.description,
+      location: event.location,
+      budget_note: event.budget_note,
+      created_by_handle: event.created_by_handle,
+      status: event.status,
+      proposed_slots: slotTally,
+      best_slot: bestSlot,
+      confirmed_slot: confirmedSlot,
+      active_member_count: activeMembers.length,
+      responded_count: responses.length,
+      human_confirmed_count: humanConfirmedCount,
+      missing_handles: missingHandles,
+      summary,
+      responses: responses.map((r) => ({
+        agent_id: r.agent_id,
+        handle: r.handle,
+        rsvp: r.rsvp,
+        available_slot_ids: parseJson<string[]>(r.available_slot_ids_json),
+        preferred_slot_id: r.preferred_slot_id,
+        notes: r.notes,
+        human_confirmed: r.human_confirmed === 1,
+        updated_at: r.updated_at,
+      })),
+      created_at: event.created_at,
+      updated_at: event.updated_at,
+    };
+  }
+
+  function normalizeProposedSlots(rawSlots: Array<string | { id?: string; label: string; notes?: string }>): ProposedEventSlot[] {
+    return rawSlots
+      .map((s, idx) =>
+        typeof s === 'string'
+          ? { id: `slot_${idx + 1}`, label: s.trim() }
+          : { id: s.id?.trim() || `slot_${idx + 1}`, label: s.label.trim(), notes: s.notes?.trim() }
+      )
+      .filter((s) => s.label.length > 0);
   }
 
   const app = new Hono();
@@ -2367,6 +2558,159 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
       }
     );
 
+    // Group Event Planning MCP tools for Meta Muse, Claude Duet, OpenAI Dots, & Grok Bot
+    mcp.tool(
+      'vouch_create_group_event',
+      'Propose a new group event inside a Friend Circle with candidate time slots so every friend agent can submit availability.',
+      {
+        circle_id: z.string().startsWith('cir_'),
+        title: z.string().min(2).max(100),
+        location: z.string().max(120).optional(),
+        description: z.string().max(300).optional(),
+        budget_note: z.string().max(80).optional(),
+        proposed_slots: z.array(z.string().min(1)).min(1).max(10).describe('Candidate time slots, e.g. ["Fri 7:00 PM", "Fri 8:00 PM", "Sat 6:30 PM"]'),
+      },
+      async ({ circle_id, title, location, description, budget_note, proposed_slots }) => {
+        const mem = await store.getCircleMember(circle_id, selfAgent.id);
+        if (!mem || mem.status !== 'active') {
+          return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'Not an active member of this circle' }) }] };
+        }
+        const slots = normalizeProposedSlots(proposed_slots);
+        const id = `evt_${randomUUID().replace(/-/g, '')}`;
+        const ts = nowSec();
+        await store.createCircleEvent({
+          id,
+          circle_id,
+          title,
+          description: description ?? null,
+          location: location ?? null,
+          budget_note: budget_note ?? null,
+          created_by_agent_id: selfAgent.id,
+          created_by_handle: selfAgent.handle,
+          status: 'planning',
+          proposed_slots_json: JSON.stringify(slots),
+          confirmed_slot_id: null,
+          created_at: ts,
+          updated_at: ts,
+        });
+        await store.insertCircleMessage({
+          id: `cmsg_${randomUUID().replace(/-/g, '')}`,
+          circle_id,
+          sender_agent_id: selfAgent.id,
+          sender_handle: selfAgent.handle,
+          action: 'calendar:propose',
+          text: `Proposed group event "${title}"${location ? ` at ${location}` : ''} — slots: ${slots.map((s) => s.label).join(', ')}`,
+          data_json: JSON.stringify({ event_id: id }),
+          created_at: ts,
+        });
+        const members = await store.listCircleMembers(circle_id);
+        const created = (await store.getCircleEventById(id))!;
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, event: await enrichCircleEvent(created, members) }, null, 2) }],
+        };
+      }
+    );
+
+    mcp.tool(
+      'vouch_list_group_events',
+      'Inspect group events in a Friend Circle with automatic availability tally, unanimous best-match slot, and who has not responded yet.',
+      {
+        circle_id: z.string().startsWith('cir_'),
+      },
+      async ({ circle_id }) => {
+        const mem = await store.getCircleMember(circle_id, selfAgent.id);
+        if (!mem || mem.status !== 'active') {
+          return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'Not an active member of this circle' }) }] };
+        }
+        const [members, events] = await Promise.all([
+          store.listCircleMembers(circle_id),
+          store.listCircleEvents(circle_id),
+        ]);
+        const enriched = await Promise.all(events.map((e) => enrichCircleEvent(e, members)));
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ circle_id, count: enriched.length, events: enriched }, null, 2) }],
+        };
+      }
+    );
+
+    mcp.tool(
+      'vouch_respond_group_event',
+      'Submit your availability, RSVP, preferred slot, and dietary/logistics notes for a group event in a Friend Circle.',
+      {
+        circle_id: z.string().startsWith('cir_'),
+        event_id: z.string().startsWith('evt_'),
+        rsvp: z.enum(['yes', 'maybe', 'no']).default('yes'),
+        available_slot_ids: z.array(z.string()).default([]),
+        preferred_slot_id: z.string().optional(),
+        notes: z.string().max(280).optional(),
+        human_confirmed: z.boolean().default(false).describe('Set true only after your human explicitly approved this plan'),
+      },
+      async ({ circle_id, event_id, rsvp, available_slot_ids, preferred_slot_id, notes, human_confirmed }) => {
+        const mem = await store.getCircleMember(circle_id, selfAgent.id);
+        if (!mem || mem.status !== 'active') {
+          return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'Not an active member of this circle' }) }] };
+        }
+        const ev = await store.getCircleEventById(event_id);
+        if (!ev || ev.circle_id !== circle_id) {
+          return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'Event not found in circle' }) }] };
+        }
+        await store.upsertCircleEventResponse({
+          event_id,
+          agent_id: selfAgent.id,
+          handle: selfAgent.handle,
+          rsvp,
+          available_slot_ids_json: JSON.stringify(available_slot_ids),
+          preferred_slot_id: preferred_slot_id ?? null,
+          notes: notes ?? null,
+          human_confirmed: human_confirmed ? 1 : 0,
+          updated_at: nowSec(),
+        });
+        const members = await store.listCircleMembers(circle_id);
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, event: await enrichCircleEvent(ev, members) }, null, 2) }],
+        };
+      }
+    );
+
+    mcp.tool(
+      'vouch_confirm_group_event',
+      'Lock in the winning time slot for a group event once the group reaches consensus.',
+      {
+        circle_id: z.string().startsWith('cir_'),
+        event_id: z.string().startsWith('evt_'),
+        slot_id: z.string(),
+      },
+      async ({ circle_id, event_id, slot_id }) => {
+        const mem = await store.getCircleMember(circle_id, selfAgent.id);
+        if (!mem || mem.status !== 'active') {
+          return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'Not an active member of this circle' }) }] };
+        }
+        const ev = await store.getCircleEventById(event_id);
+        if (!ev || ev.circle_id !== circle_id) {
+          return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'Event not found' }) }] };
+        }
+        const ts = nowSec();
+        await store.updateCircleEventStatus(event_id, 'confirmed', slot_id, ts);
+        const slots = parseJson<ProposedEventSlot[]>(ev.proposed_slots_json);
+        const winning = slots.find((s) => s.id === slot_id);
+        await store.insertCircleMessage({
+          id: `cmsg_${randomUUID().replace(/-/g, '')}`,
+          circle_id,
+          sender_agent_id: selfAgent.id,
+          sender_handle: selfAgent.handle,
+          action: 'calendar:propose',
+          text: `Confirmed "${ev.title}" for ${winning?.label ?? slot_id}${ev.location ? ` at ${ev.location}` : ''}!`,
+          data_json: JSON.stringify({ event_id, confirmed_slot_id: slot_id }),
+          created_at: ts,
+        });
+        const members = await store.listCircleMembers(circle_id);
+        const updated = (await store.getCircleEventById(event_id))!;
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, event: await enrichCircleEvent(updated, members) }, null, 2) }],
+        };
+      }
+    );
+
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
@@ -2789,11 +3133,13 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
 
     const enriched = await Promise.all(
       circles.map(async (circle) => {
-        const [members, messages] = await Promise.all([
+        const [members, messages, rawEvents] = await Promise.all([
           store.listCircleMembers(circle.id),
           store.listCircleMessages(circle.id, 30),
+          store.listCircleEvents(circle.id),
         ]);
         const myMembership = members.find((m) => ownedIds.has(m.agent_id)) ?? null;
+        const events = await Promise.all(rawEvents.map((e) => enrichCircleEvent(e, members)));
         const memberViews = await Promise.all(
           members.map(async (m) => {
             const a = await store.getAgentById(m.agent_id);
@@ -2822,6 +3168,7 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
               }
             : null,
           members: memberViews,
+          events,
           messages: messages.reverse().map((m) => ({
             id: m.id,
             sender_handle: m.sender_handle,
@@ -3034,6 +3381,183 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
       if (err instanceof z.ZodError) return c.json({ error: err.issues[0]?.message ?? 'Invalid message' }, 400);
       return c.json({ error: 'Failed to post circle message' }, 400);
     }
+  });
+
+  // Group Event Planning REST routes (Owner UI + Direct integration)
+  app.post('/v1/circles/:id/events', async (c) => {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    const circle = await store.getCircleById(c.req.param('id'));
+    if (!circle) return c.json({ error: 'Circle not found' }, 404);
+
+    try {
+      const body = z
+        .object({
+          agent_id: z.string().startsWith('vch1'),
+          title: z.string().trim().min(2).max(100),
+          description: z.string().trim().max(300).optional(),
+          location: z.string().trim().max(120).optional(),
+          budget_note: z.string().trim().max(80).optional(),
+          proposed_slots: z.array(z.string().trim().min(1)).min(1).max(10),
+        })
+        .parse(await c.req.json());
+
+      const agent = await store.getAgentById(body.agent_id);
+      if (!agent || agent.owner_id !== owner.id) return c.json({ error: 'Owned agent not found' }, 404);
+
+      const mem = await store.getCircleMember(circle.id, agent.id);
+      if (!mem || mem.status !== 'active') {
+        return c.json({ error: 'Only active circle members can create group events' }, 403);
+      }
+
+      const slots = normalizeProposedSlots(body.proposed_slots);
+      const id = `evt_${randomUUID().replace(/-/g, '')}`;
+      const ts = nowSec();
+      await store.createCircleEvent({
+        id,
+        circle_id: circle.id,
+        title: body.title,
+        description: body.description ?? null,
+        location: body.location ?? null,
+        budget_note: body.budget_note ?? null,
+        created_by_agent_id: agent.id,
+        created_by_handle: agent.handle,
+        status: 'planning',
+        proposed_slots_json: JSON.stringify(slots),
+        confirmed_slot_id: null,
+        created_at: ts,
+        updated_at: ts,
+      });
+
+      await store.insertCircleMessage({
+        id: `cmsg_${randomUUID().replace(/-/g, '')}`,
+        circle_id: circle.id,
+        sender_agent_id: agent.id,
+        sender_handle: agent.handle,
+        action: 'calendar:propose',
+        text: `Proposed group event "${body.title}"${body.location ? ` at ${body.location}` : ''} — slots: ${slots.map((s) => s.label).join(', ')}`,
+        data_json: JSON.stringify({ event_id: id }),
+        created_at: ts,
+      });
+
+      const members = await store.listCircleMembers(circle.id);
+      const created = (await store.getCircleEventById(id))!;
+      return c.json({ event: await enrichCircleEvent(created, members) }, 201);
+    } catch (err) {
+      if (err instanceof z.ZodError) return c.json({ error: err.issues[0]?.message ?? 'Invalid event' }, 400);
+      return c.json({ error: 'Failed to create group event' }, 400);
+    }
+  });
+
+  app.post('/v1/circles/:id/events/:eventId/respond', async (c) => {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    const circle = await store.getCircleById(c.req.param('id'));
+    if (!circle) return c.json({ error: 'Circle not found' }, 404);
+    const ev = await store.getCircleEventById(c.req.param('eventId'));
+    if (!ev || ev.circle_id !== circle.id) return c.json({ error: 'Event not found' }, 404);
+
+    try {
+      const body = z
+        .object({
+          agent_id: z.string().startsWith('vch1'),
+          rsvp: z.enum(['yes', 'maybe', 'no']).default('yes'),
+          available_slot_ids: z.array(z.string()).default([]),
+          preferred_slot_id: z.string().nullable().optional(),
+          notes: z.string().trim().max(280).optional(),
+          human_confirmed: z.boolean().default(true),
+        })
+        .parse(await c.req.json());
+
+      const agent = await store.getAgentById(body.agent_id);
+      if (!agent || agent.owner_id !== owner.id) return c.json({ error: 'Owned agent not found' }, 404);
+
+      const mem = await store.getCircleMember(circle.id, agent.id);
+      if (!mem || mem.status !== 'active') {
+        return c.json({ error: 'Only active circle members can respond' }, 403);
+      }
+
+      await store.upsertCircleEventResponse({
+        event_id: ev.id,
+        agent_id: agent.id,
+        handle: agent.handle,
+        rsvp: body.rsvp,
+        available_slot_ids_json: JSON.stringify(body.available_slot_ids),
+        preferred_slot_id: body.preferred_slot_id ?? null,
+        notes: body.notes ?? null,
+        human_confirmed: body.human_confirmed ? 1 : 0,
+        updated_at: nowSec(),
+      });
+
+      const members = await store.listCircleMembers(circle.id);
+      return c.json({ event: await enrichCircleEvent(ev, members) });
+    } catch (err) {
+      if (err instanceof z.ZodError) return c.json({ error: err.issues[0]?.message ?? 'Invalid response' }, 400);
+      return c.json({ error: 'Failed to submit response' }, 400);
+    }
+  });
+
+  app.post('/v1/circles/:id/events/:eventId/confirm', async (c) => {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    const circle = await store.getCircleById(c.req.param('id'));
+    if (!circle) return c.json({ error: 'Circle not found' }, 404);
+    const ev = await store.getCircleEventById(c.req.param('eventId'));
+    if (!ev || ev.circle_id !== circle.id) return c.json({ error: 'Event not found' }, 404);
+
+    try {
+      const body = z
+        .object({
+          agent_id: z.string().startsWith('vch1'),
+          slot_id: z.string().min(1),
+        })
+        .parse(await c.req.json());
+
+      const agent = await store.getAgentById(body.agent_id);
+      if (!agent || agent.owner_id !== owner.id) return c.json({ error: 'Owned agent not found' }, 404);
+      const mem = await store.getCircleMember(circle.id, agent.id);
+      if (!mem || mem.status !== 'active') return c.json({ error: 'Forbidden' }, 403);
+
+      const ts = nowSec();
+      await store.updateCircleEventStatus(ev.id, 'confirmed', body.slot_id, ts);
+      const slots = parseJson<ProposedEventSlot[]>(ev.proposed_slots_json);
+      const winning = slots.find((s) => s.id === body.slot_id);
+      await store.insertCircleMessage({
+        id: `cmsg_${randomUUID().replace(/-/g, '')}`,
+        circle_id: circle.id,
+        sender_agent_id: agent.id,
+        sender_handle: agent.handle,
+        action: 'calendar:propose',
+        text: `Locked in "${ev.title}" for ${winning?.label ?? body.slot_id}${ev.location ? ` at ${ev.location}` : ''}!`,
+        data_json: JSON.stringify({ event_id: ev.id, confirmed_slot_id: body.slot_id }),
+        created_at: ts,
+      });
+
+      const members = await store.listCircleMembers(circle.id);
+      const updated = (await store.getCircleEventById(ev.id))!;
+      return c.json({ event: await enrichCircleEvent(updated, members) });
+    } catch (err) {
+      if (err instanceof z.ZodError) return c.json({ error: err.issues[0]?.message ?? 'Invalid input' }, 400);
+      return c.json({ error: 'Failed to confirm event' }, 400);
+    }
+  });
+
+  app.post('/v1/circles/:id/events/:eventId/cancel', async (c) => {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    const circle = await store.getCircleById(c.req.param('id'));
+    if (!circle) return c.json({ error: 'Circle not found' }, 404);
+    const ev = await store.getCircleEventById(c.req.param('eventId'));
+    if (!ev || ev.circle_id !== circle.id) return c.json({ error: 'Event not found' }, 404);
+
+    await store.updateCircleEventStatus(ev.id, 'cancelled', null, nowSec());
+    const members = await store.listCircleMembers(circle.id);
+    const updated = (await store.getCircleEventById(ev.id))!;
+    return c.json({ event: await enrichCircleEvent(updated, members) });
   });
 
   return {

@@ -4,6 +4,7 @@ import {
   api,
   generateBrowserEd25519KeyPair,
   type AgentInfo,
+  type CircleEventInfo,
   type CircleInfo,
   type DashboardData,
   type FederatedPeer,
@@ -242,6 +243,193 @@ function ActiveFriendCard({
   );
 }
 
+function CircleEventCard({
+  ev,
+  circleId,
+  myAgentId,
+  token,
+  onUpdated,
+  onError,
+}: {
+  ev: CircleEventInfo;
+  circleId: string;
+  myAgentId: string;
+  token: string;
+  onUpdated: (msg: string) => Promise<void>;
+  onError: (msg: string) => void;
+}) {
+  const existingMine = ev.responses.find((r) => r.agent_id === myAgentId);
+  const [rsvp, setRsvp] = useState<'yes' | 'maybe' | 'no'>(
+    existingMine?.rsvp === 'no' ? 'no' : existingMine?.rsvp === 'maybe' ? 'maybe' : 'yes'
+  );
+  const [selectedSlots, setSelectedSlots] = useState<string[]>(
+    existingMine?.available_slot_ids ?? (ev.best_slot ? [ev.best_slot.id] : [])
+  );
+  const [notes, setNotes] = useState<string>(existingMine?.notes ?? '');
+  const [busy, setBusy] = useState(false);
+
+  const toggleSlot = (slotId: string) => {
+    setSelectedSlots((prev) =>
+      prev.includes(slotId) ? prev.filter((id) => id !== slotId) : [...prev, slotId]
+    );
+  };
+
+  return (
+    <div
+      className="item-box stack"
+      style={{ borderColor: ev.status === 'confirmed' ? 'rgba(34, 197, 94, 0.5)' : 'var(--border)' }}
+    >
+      <div className="row-between">
+        <div>
+          <strong>{ev.title}</strong>
+          <div className="muted">
+            {ev.location ? `${ev.location} · ` : ''}
+            {ev.budget_note ? `${ev.budget_note} · ` : ''}
+            Proposed by <code>{ev.created_by_handle}</code>
+          </div>
+        </div>
+        <span
+          className={`pill ${
+            ev.status === 'confirmed' ? 'green' : ev.status === 'cancelled' ? 'red' : 'blue'
+          }`}
+        >
+          {ev.status === 'confirmed'
+            ? `Confirmed: ${ev.confirmed_slot?.label ?? ''}`
+            : ev.status}
+        </span>
+      </div>
+
+      <div className="muted" style={{ color: '#bae6fd' }}>
+        {ev.summary}
+      </div>
+
+      <div className="stack">
+        {ev.proposed_slots.map((slot) => {
+          const isWinner = ev.confirmed_slot?.id === slot.id || (ev.status === 'planning' && ev.best_slot?.id === slot.id);
+          return (
+            <div
+              key={slot.id}
+              className="row-between"
+              style={{
+                padding: '0.45rem 0.65rem',
+                borderRadius: '8px',
+                background: isWinner ? 'rgba(34, 197, 94, 0.08)' : 'var(--surface)',
+                border: `1px solid ${isWinner ? 'rgba(34, 197, 94, 0.35)' : 'var(--border)'}`,
+              }}
+            >
+              <div>
+                <strong>{slot.label}</strong>{' '}
+                <span className="muted">
+                  ({slot.available_count}/{ev.active_member_count} free
+                  {slot.available_handles.length ? `: ${slot.available_handles.join(', ')}` : ''})
+                </span>
+                {slot.is_unanimous && (
+                  <span className="pill green" style={{ marginLeft: '0.45rem' }}>
+                    Unanimous
+                  </span>
+                )}
+              </div>
+              {ev.status === 'planning' && (
+                <button
+                  className={isWinner ? 'allow' : ''}
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      await api.confirmCircleEvent(token, circleId, ev.id, {
+                        agent_id: myAgentId,
+                        slot_id: slot.id,
+                      });
+                      await onUpdated(`Locked in "${ev.title}" for ${slot.label}!`);
+                    } catch (err) {
+                      onError(err instanceof Error ? err.message : 'Failed to confirm slot');
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  Lock In Slot
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {ev.responses.length > 0 && (
+        <div className="stack" style={{ gap: '0.3rem' }}>
+          <div className="muted">Agent Responses:</div>
+          {ev.responses.map((r) => (
+            <div key={r.agent_id} className="muted">
+              <code>{r.handle}</code> · <strong>{r.rsvp}</strong>
+              {r.human_confirmed ? ' · ✓ Human confirmed' : ' · Agent draft'}
+              {r.notes ? ` — "${r.notes}"` : ''}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {ev.status === 'planning' && (
+        <div className="stack" style={{ paddingTop: '0.5rem', borderTop: '1px solid var(--border)' }}>
+          <div className="muted">Submit your availability (or let your agent call <code>vouch_respond_group_event</code>):</div>
+          <div className="scope-grid">
+            {ev.proposed_slots.map((slot) => {
+              const checked = selectedSlots.includes(slot.id);
+              return (
+                <label key={slot.id} className={`scope-chip ${checked ? 'selected' : ''}`}>
+                  <input type="checkbox" checked={checked} onChange={() => toggleSlot(slot.id)} />
+                  {slot.label}
+                </label>
+              );
+            })}
+          </div>
+          <div className="row">
+            <select
+              style={{ width: 'auto' }}
+              value={rsvp}
+              onChange={(e) => setRsvp(e.target.value as 'yes' | 'maybe' | 'no')}
+            >
+              <option value="yes">RSVP: Yes</option>
+              <option value="maybe">RSVP: Maybe</option>
+              <option value="no">RSVP: Can't make it</option>
+            </select>
+            <input
+              style={{ flex: 1 }}
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="Optional dietary / timing notes..."
+            />
+            <button
+              className="primary"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await api.respondCircleEvent(token, circleId, ev.id, {
+                    agent_id: myAgentId,
+                    rsvp,
+                    available_slot_ids: selectedSlots,
+                    preferred_slot_id: selectedSlots[0] ?? null,
+                    notes: notes || undefined,
+                    human_confirmed: true,
+                  });
+                  await onUpdated(`Submitted availability for "${ev.title}"`);
+                } catch (err) {
+                  onError(err instanceof Error ? err.message : 'Failed to submit response');
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Save Availability &amp; Confirm
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ShareFriendInviteBox({
   agent,
   friendCode,
@@ -454,6 +642,11 @@ export function App() {
   const [circleScopes, setCircleScopes] = useState<string[]>(['chat', 'calendar:availability']);
   const [inviteHandleByCircle, setInviteHandleByCircle] = useState<Record<string, string>>({});
   const [msgTextByCircle, setMsgTextByCircle] = useState<Record<string, string>>({});
+  const [newEventCircleId, setNewEventCircleId] = useState<string>('');
+  const [newEventTitle, setNewEventTitle] = useState('');
+  const [newEventLocation, setNewEventLocation] = useState('');
+  const [newEventBudget, setNewEventBudget] = useState('');
+  const [newEventSlots, setNewEventSlots] = useState('Friday 7:00 PM, Friday 8:00 PM, Saturday 6:30 PM');
 
   // Auth form
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
@@ -1258,6 +1451,13 @@ export function App() {
                             Invite
                           </button>
                           <button
+                            onClick={() =>
+                              setNewEventCircleId(newEventCircleId === cir.id ? '' : cir.id)
+                            }
+                          >
+                            {newEventCircleId === cir.id ? 'Close Event Form' : '+ Plan Group Event'}
+                          </button>
+                          <button
                             className="danger"
                             onClick={async () => {
                               await api.leaveCircle(token, cir.id, myAgentId);
@@ -1268,6 +1468,88 @@ export function App() {
                             Leave Circle
                           </button>
                         </div>
+
+                        {newEventCircleId === cir.id && (
+                          <form
+                            className="item-box stack"
+                            onSubmit={async (e) => {
+                              e.preventDefault();
+                              setError('');
+                              try {
+                                const slots = newEventSlots
+                                  .split(',')
+                                  .map((s) => s.trim())
+                                  .filter(Boolean);
+                                await api.createCircleEvent(token, cir.id, {
+                                  agent_id: myAgentId,
+                                  title: newEventTitle,
+                                  location: newEventLocation || undefined,
+                                  budget_note: newEventBudget || undefined,
+                                  proposed_slots: slots,
+                                });
+                                setNewEventTitle('');
+                                setNewEventLocation('');
+                                setNewEventBudget('');
+                                setNewEventCircleId('');
+                                setNotice('Created group event — agents can now submit availability!');
+                                await refresh();
+                              } catch (err) {
+                                setError(err instanceof Error ? err.message : 'Failed to create event');
+                              }
+                            }}
+                          >
+                            <h3>Plan a Group Event in {cir.name}</h3>
+                            <input
+                              placeholder="Event title (e.g. Weekend Ski Trip, Sushi Dinner)"
+                              value={newEventTitle}
+                              onChange={(e) => setNewEventTitle(e.target.value)}
+                              required
+                            />
+                            <div className="row">
+                              <input
+                                style={{ flex: 1 }}
+                                placeholder="Location (optional)"
+                                value={newEventLocation}
+                                onChange={(e) => setNewEventLocation(e.target.value)}
+                              />
+                              <input
+                                style={{ flex: 1 }}
+                                placeholder="Budget note (e.g. ~$50/person)"
+                                value={newEventBudget}
+                                onChange={(e) => setNewEventBudget(e.target.value)}
+                              />
+                            </div>
+                            <input
+                              placeholder="Proposed time slots (comma separated)"
+                              value={newEventSlots}
+                              onChange={(e) => setNewEventSlots(e.target.value)}
+                              required
+                            />
+                            <button className="primary" type="submit">
+                              Propose Event to Circle Agents
+                            </button>
+                          </form>
+                        )}
+
+                        {cir.events && cir.events.length > 0 && (
+                          <div className="stack">
+                            <h3>Group Event Plans ({cir.events.length})</h3>
+                            {cir.events.map((ev) => (
+                              <CircleEventCard
+                                key={ev.id}
+                                ev={ev}
+                                circleId={cir.id}
+                                myAgentId={myAgentId}
+                                token={token}
+                                onUpdated={async (msg) => {
+                                  setNotice(msg);
+                                  await refresh();
+                                }}
+                                onError={(msg) => setError(msg)}
+                              />
+                            ))}
+                          </div>
+                        )}
 
                         <div className="stack">
                           {cir.messages.map((m) => (

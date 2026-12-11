@@ -458,6 +458,62 @@ describe('@vouch/validator control plane', () => {
     const postParsed = JSON.parse(((await postMcp.json()) as { result: { content: Array<{ text: string }> } }).result.content[0].text);
     expect(postParsed.ok).toBe(true);
 
+    // 5b. Group Event Planning via MCP: Alice creates event -> both agents respond -> unanimous slot found -> lock in!
+    const callMcpTool = async (tok: string, name: string, args: Record<string, unknown>) => {
+      const r = await app.request('http://localhost:4000/mcp', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${tok}`,
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      });
+      expect(r.status).toBe(200);
+      const j = (await r.json()) as { result: { content: Array<{ text: string }> } };
+      return JSON.parse(j.result.content[0].text);
+    };
+
+    const createdEv = await callMcpTool(aliceAgent.mcp_token, 'vouch_create_group_event', {
+      circle_id: circle.id,
+      title: 'Friday Ramen Night',
+      location: 'Ippudo',
+      budget_note: '$40/person',
+      proposed_slots: ['Fri 7:00 PM', 'Fri 8:00 PM', 'Sat 7:00 PM'],
+    });
+    expect(createdEv.ok).toBe(true);
+    const eventId = createdEv.event.id;
+
+    await callMcpTool(aliceAgent.mcp_token, 'vouch_respond_group_event', {
+      circle_id: circle.id,
+      event_id: eventId,
+      rsvp: 'yes',
+      available_slot_ids: ['slot_1', 'slot_2'],
+      preferred_slot_id: 'slot_2',
+      notes: 'Vegetarian broth please',
+      human_confirmed: true,
+    });
+    const bobResp = await callMcpTool(bobMcpToken, 'vouch_respond_group_event', {
+      circle_id: circle.id,
+      event_id: eventId,
+      rsvp: 'yes',
+      available_slot_ids: ['slot_2', 'slot_3'],
+      preferred_slot_id: 'slot_2',
+      notes: 'Free after 7:30 PM',
+      human_confirmed: true,
+    });
+    expect(bobResp.event.best_slot.id).toBe('slot_2');
+    expect(bobResp.event.best_slot.is_unanimous).toBe(true);
+    expect(bobResp.event.human_confirmed_count).toBe(2);
+
+    const confirmedEv = await callMcpTool(aliceAgent.mcp_token, 'vouch_confirm_group_event', {
+      circle_id: circle.id,
+      event_id: eventId,
+      slot_id: 'slot_2',
+    });
+    expect(confirmedEv.event.status).toBe('confirmed');
+    expect(confirmedEv.event.confirmed_slot.label).toBe('Fri 8:00 PM');
+
     // Bob leaves circle -> posting denied
     const leave = await app.request(`http://localhost:4000/v1/circles/${circle.id}/leave`, {
       method: 'POST',
