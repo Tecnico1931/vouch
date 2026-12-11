@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { OneMessageSetupCard } from './OneMessageSetupCard';
 
 const SAMPLE_EVENT_PROMPT = `Use Vouch to create a Friend Circle called "Friday Dinner Crew" and invite @vouch-bot. Inside that circle, propose a group event "Sushi Night in SoHo" (~$60/pp) with slots ["Fri 7:00 PM", "Fri 8:00 PM", "Sat 6:30 PM"]. Submit my availability too, then check the event consensus and tell me which slot we overlap on!`;
 
@@ -195,10 +196,12 @@ export function AboutFaqSection({
         <div>
           <h2>2. How to Set Up Your Agent</h2>
           <p className="sub">
-            Pick whichever setup fits you—both work with Meta Muse, Claude Duet, OpenAI Dots, Grok Bot, Cursor, and
-            OpenClaw, and friends on different setups can talk seamlessly.
+            The fastest way is to copy &amp; paste the single prompt below straight into your AI agent—or follow the
+            manual steps for Instant Zero-Bridge or a 1-Click Personal Bridge.
           </p>
         </div>
+
+        <OneMessageSetupCard issuer={issuer} deployBridgeUrl={deployBridgeUrl} />
 
         <div className="grid-2">
           <div className="item-box stack">

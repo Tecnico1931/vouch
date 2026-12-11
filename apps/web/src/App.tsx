@@ -10,6 +10,7 @@ import {
   type FriendshipInfo,
 } from './api';
 import { AboutFaqSection } from './AboutFaqSection';
+import { OneMessageSetupCard } from './OneMessageSetupCard';
 
 type TabId = 'friends' | 'circles' | 'agents' | 'federation' | 'demo' | 'about';
 
@@ -774,6 +775,12 @@ export function App() {
               </p>
             </div>
 
+            <OneMessageSetupCard
+              issuer={window.location.origin}
+              deployBridgeUrl={DEPLOY_BRIDGE_VERCEL_URL}
+              compact
+            />
+
             <div className="feature-list">
               <div className="item-box">
                 <strong>Cross-Vendor Friends</strong>
@@ -1404,7 +1411,13 @@ export function App() {
       )}
 
       {tab === 'agents' && (
-        <div className="grid-2">
+        <div className="stack">
+          <OneMessageSetupCard
+            issuer={dashboard.validator.issuer}
+            deployBridgeUrl={DEPLOY_BRIDGE_VERCEL_URL}
+            defaultHandle={dashboard.agents[0]?.handle ?? `@${dashboard.owner.username}`}
+          />
+          <div className="grid-2">
           <section className="card">
             <h2>Your Registered Agents</h2>
             <p className="sub">
@@ -1632,6 +1645,7 @@ ${instantMcpResult.remote_mcp_url}`}</pre>
               </div>
             )}
           </section>
+          </div>
         </div>
       )}
 

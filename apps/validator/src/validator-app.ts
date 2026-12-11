@@ -3372,33 +3372,54 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Sign in with Vouch — Authorize MCP Agent</title>
+  <title>Connect with Vouch — Authorize MCP Agent</title>
   <style>
-    body{margin:0;background:#0c0f14;color:#edf2f7;font-family:-apple-system,BlinkMacSystemFont,Inter,sans-serif;display:grid;place-items:center;min-height:100vh}
+    body{margin:0;background:#0c0f14;color:#edf2f7;font-family:-apple-system,BlinkMacSystemFont,Inter,sans-serif;display:grid;place-items:center;min-height:100vh;padding:1rem}
     .card{width:100%;max-width:440px;background:#141922;border:1px solid #263042;border-radius:14px;padding:1.6rem}
-    h1{margin:0 0 .35rem;font-size:1.25rem} p{margin:0 0 1.2rem;color:#94a3b8;font-size:.88rem}
-    label{display:block;font-size:.8rem;color:#94a3b8;margin:.75rem 0 .3rem}
+    h1{margin:0 0 .35rem;font-size:1.25rem} p{margin:0 0 1rem;color:#94a3b8;font-size:.86rem}
+    .tabs{display:flex;gap:.5rem;margin-bottom:.75rem}
+    .tab{flex:1;background:#1b2230;color:#94a3b8;border:1px solid #263042;border-radius:8px;padding:.45rem;font-weight:600;cursor:pointer}
+    .tab.active{background:rgba(56,189,248,.16);border-color:#38bdf8;color:#edf2f7}
+    label{display:block;font-size:.8rem;color:#94a3b8;margin:.7rem 0 .28rem}
     input{width:100%;box-sizing:border-box;background:#0f141c;color:#edf2f7;border:1px solid #263042;border-radius:8px;padding:.55rem .75rem;font-size:.9rem}
-    button{margin-top:1.1rem;width:100%;background:#0ea5e9;color:#06131f;border:none;border-radius:8px;padding:.65rem;font-weight:700;font-size:.92rem;cursor:pointer}
-    button:hover{background:#38bdf8}
+    button.submit{margin-top:1.1rem;width:100%;background:#0ea5e9;color:#06131f;border:none;border-radius:8px;padding:.65rem;font-weight:700;font-size:.92rem;cursor:pointer}
+    button.submit:hover{background:#38bdf8}
   </style>
 </head>
 <body>
   <form class="card" method="POST" action="/oauth/authorize">
-    <h1>Sign in with Vouch</h1>
-    <p>Authorize your AI agent (Meta Muse, Claude Duet, OpenAI Dots, or Grok Bot) to connect to Vouch MCP.</p>
+    <h1>Connect Your Agent to Vouch</h1>
+    <p>Sign in or create a free Vouch account in one click to link Meta Muse, Claude Duet, OpenAI Dots, Grok Bot, or any MCP agent.</p>
+    <div class="tabs">
+      <button type="button" id="t-login" class="tab active" onclick="setMode('login')">Sign In</button>
+      <button type="button" id="t-reg" class="tab" onclick="setMode('register')">Create Account</button>
+    </div>
+    <input type="hidden" id="mode" name="mode" value="login" />
     <input type="hidden" name="client_id" value="${esc(clientId)}" />
     <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}" />
     <input type="hidden" name="state" value="${esc(state)}" />
     <input type="hidden" name="code_challenge" value="${esc(codeChallenge)}" />
     <label>Vouch Username</label>
-    <input name="username" required placeholder="your username" />
+    <input name="username" required placeholder="e.g. alex" />
+    <div id="disp-wrap" style="display:none">
+      <label>Display Name (optional)</label>
+      <input name="display_name" placeholder="e.g. Alex" />
+    </div>
     <label>Password</label>
-    <input type="password" name="password" required placeholder="••••••••" />
-    <label>Agent Handle (optional — leave blank to use your first agent or auto-create one)</label>
-    <input name="agent_handle" placeholder="@my-agent" />
-    <button type="submit">Authorize Agent Access</button>
+    <input type="password" name="password" required minlength="6" placeholder="••••••••" />
+    <label>Agent Handle (optional — leave blank to auto-create)</label>
+    <input name="agent_handle" placeholder="@alex-agent" />
+    <button id="sub-btn" class="submit" type="submit">Sign In &amp; Authorize Agent</button>
   </form>
+  <script>
+    function setMode(m){
+      document.getElementById('mode').value=m;
+      document.getElementById('t-login').classList.toggle('active',m==='login');
+      document.getElementById('t-reg').classList.toggle('active',m==='register');
+      document.getElementById('disp-wrap').style.display=m==='register'?'block':'none';
+      document.getElementById('sub-btn').textContent=m==='register'?'Create Account & Authorize Agent':'Sign In & Authorize Agent';
+    }
+  </script>
 </body>
 </html>`;
     return c.html(html);
@@ -3416,7 +3437,7 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
       }
     }
 
-    const { client_id, redirect_uri, state, code_challenge, username, password, agent_handle } = form;
+    const { client_id, redirect_uri, state, code_challenge, username, password, agent_handle, mode, display_name } = form;
     if (!client_id || !redirect_uri || !code_challenge || !username || !password) {
       return c.json({ error: 'invalid_request', error_description: 'Missing required OAuth or login fields' }, 400);
     }
@@ -3428,9 +3449,36 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
       return c.json({ error: 'invalid_redirect_uri' }, 400);
     }
 
-    const owner = await store.getOwnerByUsername(username.trim().toLowerCase());
-    if (!owner || !verifyPassword(password, owner.password_hash)) {
-      return c.json({ error: 'access_denied', error_description: 'Invalid username or password' }, 401);
+    const cleanUser = username.trim().toLowerCase();
+    let owner = await store.getOwnerByUsername(cleanUser);
+    if (mode === 'register') {
+      if (owner) {
+        return c.json({ error: 'access_denied', error_description: `Username "${cleanUser}" is already taken` }, 409);
+      }
+      const parsedReg = RegisterOwnerSchema.safeParse({
+        username: cleanUser,
+        password,
+        display_name: display_name?.trim() || cleanUser,
+      });
+      if (!parsedReg.success) {
+        return c.json({ error: 'invalid_request', error_description: parsedReg.error.issues[0]?.message ?? 'Invalid signup details' }, 400);
+      }
+      const newOwnerId = `own_${randomUUID().replace(/-/g, '')}`;
+      const ts = nowSec();
+      owner = {
+        id: newOwnerId,
+        username: parsedReg.data.username,
+        display_name: parsedReg.data.display_name ?? parsedReg.data.username,
+        password_hash: hashPassword(parsedReg.data.password),
+        token_hash: sha256Base64Url(generateOwnerToken()),
+        created_at: ts,
+      };
+      await store.createOwner(owner);
+      await logAudit('owner_registered', newOwnerId, null, { username: owner.username, via: 'oauth_authorize' });
+    } else {
+      if (!owner || !verifyPassword(password, owner.password_hash)) {
+        return c.json({ error: 'access_denied', error_description: 'Invalid username or password' }, 401);
+      }
     }
 
     const ownedAgents = await store.listAgentsByOwner(owner.id);
