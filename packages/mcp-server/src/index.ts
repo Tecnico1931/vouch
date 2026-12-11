@@ -119,7 +119,7 @@ server.tool(
     peer: z.string().describe('Friend agent @handle or vch1... address'),
     action: z.string().default('chat').describe('Action / scope to invoke (e.g. chat, calendar:availability)'),
     text: z.string().describe('Message text to send directly to the friend agent'),
-    data: z.record(z.unknown()).optional().describe('Optional structured JSON payload'),
+    data: z.record(z.string(), z.unknown()).optional().describe('Optional structured JSON payload'),
     a2a: z.boolean().optional().describe('If true, send as A2A JSON-RPC 2.0 message/send to /a2a'),
     validator_url: z.string().url().optional().describe('Optional federated validator URL that vouches for this friendship'),
   },

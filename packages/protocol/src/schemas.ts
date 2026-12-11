@@ -150,7 +150,7 @@ export const DirectMessageEnvelopeSchema = z.object({
   id: z.string().optional(),
   action: z.string().min(1).default('chat'),
   text: z.string().optional(),
-  data: z.record(z.unknown()).optional(),
+  data: z.record(z.string(), z.unknown()).optional(),
   timestamp: z.string().optional(),
 });
 

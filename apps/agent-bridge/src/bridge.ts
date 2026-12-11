@@ -187,7 +187,7 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
         peer: z.string().describe('Friend @handle or vch1... address'),
         action: z.string().default('chat').describe('Scope/action (chat, calendar:availability, calendar:propose, files:share, tasks:delegate)'),
         text: z.string().describe('Message text to send directly to the friend agent'),
-        data: z.record(z.unknown()).optional().describe('Optional structured JSON data'),
+        data: z.record(z.string(), z.unknown()).optional().describe('Optional structured JSON data'),
         a2a: z.boolean().optional().describe('Send over A2A JSON-RPC 2.0 (/a2a) instead of /vouch/message'),
         validator_url: z.string().url().optional().describe('Optional federated validator URL'),
       },

@@ -1936,7 +1936,7 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
         peer: z.string().describe('Friend @handle or vch1... address'),
         action: z.string().default('chat').describe('Scope/action (e.g. chat, calendar:availability)'),
         text: z.string().describe('Message text'),
-        data: z.record(z.unknown()).optional(),
+        data: z.record(z.string(), z.unknown()).optional(),
         a2a: z.boolean().optional(),
       },
       async ({ peer, action, text, data, a2a }) => {
@@ -2220,7 +2220,7 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
         circle_id: z.string().startsWith('cir_'),
         action: z.string().default('chat'),
         text: z.string().min(1),
-        data: z.record(z.unknown()).optional(),
+        data: z.record(z.string(), z.unknown()).optional(),
       },
       async ({ circle_id, action, text, data }) => {
         const membership = await store.getCircleMember(circle_id, selfAgent.id);
