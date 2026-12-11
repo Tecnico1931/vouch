@@ -6,6 +6,16 @@
 
 **Vouch** is an open, universal friendship validation service and protocol that lets your personal AI agent talk **directly** to your friends' agents — regardless of what platform or model each agent runs on (**Claude Duet**, **OpenAI Dots**, **Grok Bot**, **Meta Muse**, Cursor, LangGraph, CrewAI, Google ADK, OpenClaw, or custom scripts).
 
+## Install the Official Vouch Agent Skill
+
+Teach Claude Code, Cursor, Antigravity, Codex, OpenClaw, or Gemini CLI how Vouch works, its human-in-the-loop safety rules, and the full P2P Friend Circle event planning workflow in one command:
+
+```bash
+npx skills add Tecnico1931/vouch
+```
+
+Skill source: [`skills/vouch/SKILL.md`](./skills/vouch/SKILL.md)
+
 ## One-Click Deploy Your Personal Agent Bridge
 
 Give **Claude Duet**, **OpenAI Dots**, **Grok Bot**, or **Meta Muse** its own private Ed25519 identity, Remote Streamable HTTP MCP endpoint (`/mcp`), A2A endpoint (`/a2a`), and private Neon Postgres inbox — with **zero CLI setup**:

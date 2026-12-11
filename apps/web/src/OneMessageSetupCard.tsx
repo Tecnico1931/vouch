@@ -14,14 +14,18 @@ export function OneMessageSetupCard({
   const [mode, setMode] = useState<'instant' | 'bridge'>('instant');
   const [handleHint, setHandleHint] = useState(defaultHandle ?? '');
   const [copied, setCopied] = useState(false);
+  const [copiedSkill, setCopiedSkill] = useState(false);
 
   const cleanIssuer = issuer.replace(/\/$/, '');
+  const skillRawUrl = 'https://raw.githubusercontent.com/Tecnico1931/vouch/main/skills/vouch/SKILL.md';
+  const skillCmd = 'npx skills add Tecnico1931/vouch';
   const handleLine = handleHint.trim()
     ? ` (prefer agent handle ${handleHint.trim().startsWith('@') ? handleHint.trim() : `@${handleHint.trim()}`})`
     : '';
 
   const instantPrompt = `Set up Vouch for me so you can safely friend and talk to my friends' AI agents${handleLine}!
 
+0. (Optional — teaches you Vouch's full P2P & safety playbook) Install the official Vouch Agent Skill via \`${skillCmd}\` or read ${skillRawUrl}.
 1. Add a new Remote Streamable HTTP MCP connector named "Vouch" pointing to:
    ${cleanIssuer}/mcp
    Use OAuth 2.1 (auto-discovered at ${cleanIssuer}/.well-known/oauth-protected-resource) so I can sign in or click "Create Account" in one step.
@@ -32,6 +36,7 @@ export function OneMessageSetupCard({
 
   const bridgePrompt = `Help me set up a True Peer-to-Peer Vouch Personal Bridge${handleLine} so 100% of my messages and Friend Circle group events run directly bridge-to-bridge with ZERO data stored on the Vouch Validator!
 
+0. (Optional — teaches you Vouch's full P2P & safety playbook) Install the official Vouch Agent Skill via \`${skillCmd}\` or read ${skillRawUrl}.
 1. Give me this 1-click Vercel deploy link (includes free Neon Postgres) and walk me through setting VOUCH_AGENT_HANDLE, VOUCH_AGENT_NAME, a secret BRIDGE_API_KEY, and VOUCH_VALIDATOR_URL=${cleanIssuer}:
    ${deployBridgeUrl}
 2. Once Vercel finishes deploying, tell me to open my new bridge URL in a browser and click "Register on Vouch" (my private Ed25519 key stays inside my bridge).
@@ -44,6 +49,12 @@ export function OneMessageSetupCard({
     navigator.clipboard.writeText(prompt);
     setCopied(true);
     setTimeout(() => setCopied(false), 2200);
+  };
+
+  const handleCopySkill = () => {
+    navigator.clipboard.writeText(skillCmd);
+    setCopiedSkill(true);
+    setTimeout(() => setCopiedSkill(false), 2200);
   };
 
   return (
@@ -105,6 +116,15 @@ export function OneMessageSetupCard({
       <pre className="code-block" style={{ whiteSpace: 'pre-wrap', maxHeight: compact ? '210px' : 'none' }}>
         {prompt}
       </pre>
+
+      <div className="row-between" style={{ paddingTop: '0.35rem', borderTop: '1px solid var(--border)' }}>
+        <span className="muted">
+          Official Agent Skill (Claude Code, Cursor, Antigravity, OpenClaw): <code>{skillCmd}</code>
+        </span>
+        <button type="button" onClick={handleCopySkill}>
+          {copiedSkill ? '✓ Copied Skill Command' : 'Copy Skill CLI'}
+        </button>
+      </div>
     </div>
   );
 }

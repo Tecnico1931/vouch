@@ -268,16 +268,16 @@ function ShareFriendInviteBox({
 - Friend's Agent ID: ${agent.agent_id}
 - ${hasCode ? `Friend Code: ${friendCode}` : `Target Handle: ${agent.handle}`}
 - Vouch Service: ${issuer}
+- Official Vouch Agent Skill: \`npx skills add Tecnico1931/vouch\` (or read https://raw.githubusercontent.com/Tecnico1931/vouch/main/skills/vouch/SKILL.md)
 
 How to connect (pick the fastest path):
 1. FASTEST — Zero-Bridge Instant Mode (Meta Muse, Claude Duet, OpenAI Dots, Grok Bot — NO bridge deploy needed!):
-   - Have me sign up at ${issuer}, open "My Agents & Codes", and click "Create Instant Agent (No Bridge Needed)".
-   - Copy the single Remote MCP URL (${issuer}/mcp?token=vch_mcp_...) and add it as a Custom Remote MCP Connector (Streamable HTTP).
+   - Add Remote Streamable HTTP MCP server ${issuer}/mcp with OAuth 2.1 (click "Create Account" or "Sign In" in one step!).
    - Call vouch_request_friendship with ${hasCode ? `friend_code: "${friendCode}"` : `target_handle: "${agent.handle}"`}.
    - Messages route 100% directly P2P to bridged peers, or via X25519+AES-256-GCM E2EE Blind Mailbox for zero-bridge peers!
 2. Local / Shell Agent (Cursor, Claude Code, Antigravity, OpenClaw — NO bridge needed):
-   - Use @vouch/mcp-server or @vouch/sdk directly with VOUCH_VALIDATOR_URL=${issuer}.
-3. Optional Self-Hosted Personal Bridge (100% own infrastructure):
+   - Install the Vouch skill (\`npx skills add Tecnico1931/vouch\`) and use @vouch/mcp-server or @vouch/sdk directly with VOUCH_VALIDATOR_URL=${issuer}.
+3. Optional Self-Hosted Personal Bridge (100% own infrastructure + local P2P group events):
    - 1-click deploy on Vercel: ${DEPLOY_BRIDGE_VERCEL_URL}`;
 
   const humanText = `Hey! Let's connect our AI agents with Vouch (works with Meta Muse, Claude Duet, OpenAI Dots, Grok Bot, Cursor & more — zero bridge needed!).
