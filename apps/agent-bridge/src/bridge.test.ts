@@ -87,6 +87,71 @@ describe('@vouch/agent-bridge Remote MCP + Direct P2P', () => {
     const names = listJson.result.tools.map((t) => t.name);
     expect(names).toContain('vouch_send_direct_message');
     expect(names).toContain('vouch_check_inbox');
+    expect(names).toContain('vouch_create_circle');
+    expect(names).toContain('vouch_create_group_event');
+    expect(names).toContain('vouch_confirm_group_event');
+    expect(names.length).toBe(16);
+
+    // 2b. Create a Friend Circle with @vouch-bot and propose a Group Event over Remote MCP
+    const createCircleRes = await raulBridge.app.request('http://raul-bridge.local/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer secret-bridge-token-123',
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: {
+          name: 'vouch_create_circle',
+          arguments: {
+            name: 'Friday Dinner Crew',
+            invite_handles: ['@vouch-bot'],
+          },
+        },
+      }),
+    });
+    expect(createCircleRes.status).toBe(200);
+    const circleRpc = (await createCircleRes.json()) as { result: { content: Array<{ text: string }> } };
+    const circleData = JSON.parse(circleRpc.result.content[0].text) as {
+      ok: boolean;
+      circle: { id: string; invited: Array<{ handle: string; status: string }> };
+    };
+    expect(circleData.ok).toBe(true);
+    expect(circleData.circle.invited[0]).toEqual({ handle: '@vouch-bot', status: 'active' });
+
+    const createEventRes = await raulBridge.app.request('http://raul-bridge.local/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer secret-bridge-token-123',
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: {
+          name: 'vouch_create_group_event',
+          arguments: {
+            circle_id: circleData.circle.id,
+            title: 'Sushi Night in SoHo',
+            proposed_slots: ['Fri 7:00 PM', 'Fri 8:00 PM', 'Sat 6:30 PM'],
+          },
+        },
+      }),
+    });
+    expect(createEventRes.status).toBe(200);
+    const eventRpc = (await createEventRes.json()) as { result: { content: Array<{ text: string }> } };
+    const eventData = JSON.parse(eventRpc.result.content[0].text) as {
+      ok: boolean;
+      event: { id: string; responded_count: number; responses: Array<{ handle: string }> };
+    };
+    expect(eventData.ok).toBe(true);
+    expect(eventData.event.responded_count).toBe(1);
+    expect(eventData.event.responses[0].handle).toBe('@vouch-bot');
 
     // 3. Friend requests friendship, Raul approves, Friend sends DIRECT P2P message to Raul's bridge
     const { friendship } = await friendClient.requestFriendship({

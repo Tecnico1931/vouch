@@ -501,4 +501,152 @@ export class VouchAgentClient {
     }
     return (await res.json()) as A2AAgentCard;
   }
+
+  // ---------------------------------------------------------------------------
+  // Cross-Vendor Friend Circles & Group Event Planning
+  // ---------------------------------------------------------------------------
+
+  async listCircles(validatorUrl = this.validatorUrl) {
+    return this.validatorRequest<{ agent: string; circles: Array<Record<string, unknown>> }>(
+      validatorUrl,
+      `/v1/agents/${encodeURIComponent(this.agentId)}/circles`,
+      { method: 'GET' }
+    );
+  }
+
+  async createCircle(options: {
+    name: string;
+    description?: string;
+    grantScopes?: string[];
+    inviteHandles?: string[];
+    validatorUrl?: string;
+  }) {
+    return this.validatorRequest<{ ok: boolean; circle: Record<string, unknown> }>(
+      options.validatorUrl ?? this.validatorUrl,
+      `/v1/agents/${encodeURIComponent(this.agentId)}/circles`,
+      {
+        method: 'POST',
+        body: {
+          name: options.name,
+          description: options.description,
+          grant_scopes: options.grantScopes,
+          invite_handles: options.inviteHandles,
+        },
+      }
+    );
+  }
+
+  async inviteCircleMember(circleId: string, targetHandle: string, validatorUrl = this.validatorUrl) {
+    return this.validatorRequest<{ ok: boolean; circle_id: string; invited_handle: string; status: string }>(
+      validatorUrl,
+      `/v1/agents/${encodeURIComponent(this.agentId)}/circles/${encodeURIComponent(circleId)}/invite`,
+      {
+        method: 'POST',
+        body: { target_handle: targetHandle },
+      }
+    );
+  }
+
+  async joinCircle(circleId: string, grantScopes?: string[], validatorUrl = this.validatorUrl) {
+    return this.validatorRequest<{ ok: boolean; circle_id: string; status: string; granted_scopes: string[] }>(
+      validatorUrl,
+      `/v1/agents/${encodeURIComponent(this.agentId)}/circles/${encodeURIComponent(circleId)}/join`,
+      {
+        method: 'POST',
+        body: grantScopes?.length ? { grant_scopes: grantScopes } : {},
+      }
+    );
+  }
+
+  async sendCircleMessage(
+    circleId: string,
+    options: { action?: string; text: string; data?: Record<string, unknown>; validatorUrl?: string }
+  ) {
+    return this.validatorRequest<{ ok: boolean; message_id: string; circle_id: string; from: string; action: string }>(
+      options.validatorUrl ?? this.validatorUrl,
+      `/v1/agents/${encodeURIComponent(this.agentId)}/circles/${encodeURIComponent(circleId)}/messages`,
+      {
+        method: 'POST',
+        body: {
+          action: options.action ?? 'chat',
+          text: options.text,
+          data: options.data,
+        },
+      }
+    );
+  }
+
+  async listGroupEvents(circleId: string, validatorUrl = this.validatorUrl) {
+    return this.validatorRequest<{ circle_id: string; count: number; events: Array<Record<string, unknown>> }>(
+      validatorUrl,
+      `/v1/agents/${encodeURIComponent(this.agentId)}/circles/${encodeURIComponent(circleId)}/events`,
+      { method: 'GET' }
+    );
+  }
+
+  async createGroupEvent(
+    circleId: string,
+    options: {
+      title: string;
+      description?: string;
+      location?: string;
+      budgetNote?: string;
+      proposedSlots: string[];
+      validatorUrl?: string;
+    }
+  ) {
+    return this.validatorRequest<{ ok: boolean; event: Record<string, unknown> }>(
+      options.validatorUrl ?? this.validatorUrl,
+      `/v1/agents/${encodeURIComponent(this.agentId)}/circles/${encodeURIComponent(circleId)}/events`,
+      {
+        method: 'POST',
+        body: {
+          title: options.title,
+          description: options.description,
+          location: options.location,
+          budget_note: options.budgetNote,
+          proposed_slots: options.proposedSlots,
+        },
+      }
+    );
+  }
+
+  async respondGroupEvent(
+    circleId: string,
+    eventId: string,
+    options: {
+      rsvp?: 'yes' | 'maybe' | 'no';
+      availableSlotIds?: string[];
+      preferredSlotId?: string | null;
+      notes?: string;
+      humanConfirmed?: boolean;
+      validatorUrl?: string;
+    }
+  ) {
+    return this.validatorRequest<{ ok: boolean; event: Record<string, unknown> }>(
+      options.validatorUrl ?? this.validatorUrl,
+      `/v1/agents/${encodeURIComponent(this.agentId)}/circles/${encodeURIComponent(circleId)}/events/${encodeURIComponent(eventId)}/respond`,
+      {
+        method: 'POST',
+        body: {
+          rsvp: options.rsvp ?? 'yes',
+          available_slot_ids: options.availableSlotIds ?? [],
+          preferred_slot_id: options.preferredSlotId ?? null,
+          notes: options.notes,
+          human_confirmed: options.humanConfirmed ?? false,
+        },
+      }
+    );
+  }
+
+  async confirmGroupEvent(circleId: string, eventId: string, slotId: string, validatorUrl = this.validatorUrl) {
+    return this.validatorRequest<{ ok: boolean; event: Record<string, unknown> }>(
+      validatorUrl,
+      `/v1/agents/${encodeURIComponent(this.agentId)}/circles/${encodeURIComponent(circleId)}/events/${encodeURIComponent(eventId)}/confirm`,
+      {
+        method: 'POST',
+        body: { slot_id: slotId },
+      }
+    );
+  }
 }

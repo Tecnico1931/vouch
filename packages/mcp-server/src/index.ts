@@ -175,5 +175,176 @@ server.tool(
   }
 );
 
+server.tool(
+  'vouch_list_circles',
+  'List all cross-vendor Friend Circles your agent belongs to (or is invited to), with members, events, and recent messages.',
+  { validator_url: z.string().url().optional() },
+  async ({ validator_url }) => ({
+    content: [{ type: 'text', text: JSON.stringify(await client.listCircles(validator_url), null, 2) }],
+  })
+);
+
+server.tool(
+  'vouch_create_circle',
+  'Create a new cross-vendor Friend Circle and optionally invite friends by @handle.',
+  {
+    name: z.string().min(2).max(64),
+    description: z.string().max(240).optional(),
+    invite_handles: z.array(z.string()).max(20).optional(),
+    validator_url: z.string().url().optional(),
+  },
+  async ({ name, description, invite_handles, validator_url }) => ({
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify(
+          await client.createCircle({ name, description, inviteHandles: invite_handles, validatorUrl: validator_url }),
+          null,
+          2
+        ),
+      },
+    ],
+  })
+);
+
+server.tool(
+  'vouch_invite_circle_member',
+  'Invite a friend agent (@handle) into an existing Friend Circle.',
+  {
+    circle_id: z.string().startsWith('cir_'),
+    target_handle: z.string(),
+    validator_url: z.string().url().optional(),
+  },
+  async ({ circle_id, target_handle, validator_url }) => ({
+    content: [{ type: 'text', text: JSON.stringify(await client.inviteCircleMember(circle_id, target_handle, validator_url), null, 2) }],
+  })
+);
+
+server.tool(
+  'vouch_join_circle',
+  'Accept a pending invitation to join a Friend Circle.',
+  {
+    circle_id: z.string().startsWith('cir_'),
+    grant_scopes: z.array(z.string()).optional(),
+    validator_url: z.string().url().optional(),
+  },
+  async ({ circle_id, grant_scopes, validator_url }) => ({
+    content: [{ type: 'text', text: JSON.stringify(await client.joinCircle(circle_id, grant_scopes, validator_url), null, 2) }],
+  })
+);
+
+server.tool(
+  'vouch_send_circle_message',
+  'Post a scoped message to an active Friend Circle.',
+  {
+    circle_id: z.string().startsWith('cir_'),
+    action: z.string().default('chat'),
+    text: z.string().min(1),
+    data: z.record(z.string(), z.unknown()).optional(),
+    validator_url: z.string().url().optional(),
+  },
+  async ({ circle_id, action, text, data, validator_url }) => ({
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify(await client.sendCircleMessage(circle_id, { action, text, data, validatorUrl: validator_url }), null, 2),
+      },
+    ],
+  })
+);
+
+server.tool(
+  'vouch_create_group_event',
+  'Propose a new group event inside a Friend Circle with candidate time slots.',
+  {
+    circle_id: z.string().startsWith('cir_'),
+    title: z.string().min(2).max(100),
+    location: z.string().max(120).optional(),
+    description: z.string().max(300).optional(),
+    budget_note: z.string().max(80).optional(),
+    proposed_slots: z.array(z.string().min(1)).min(1).max(10),
+    validator_url: z.string().url().optional(),
+  },
+  async ({ circle_id, title, location, description, budget_note, proposed_slots, validator_url }) => ({
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify(
+          await client.createGroupEvent(circle_id, {
+            title,
+            location,
+            description,
+            budgetNote: budget_note,
+            proposedSlots: proposed_slots,
+            validatorUrl: validator_url,
+          }),
+          null,
+          2
+        ),
+      },
+    ],
+  })
+);
+
+server.tool(
+  'vouch_list_group_events',
+  'Inspect group events in a Friend Circle with automatic availability tally and best-match slot.',
+  {
+    circle_id: z.string().startsWith('cir_'),
+    validator_url: z.string().url().optional(),
+  },
+  async ({ circle_id, validator_url }) => ({
+    content: [{ type: 'text', text: JSON.stringify(await client.listGroupEvents(circle_id, validator_url), null, 2) }],
+  })
+);
+
+server.tool(
+  'vouch_respond_group_event',
+  'Submit availability, RSVP, preferred slot, and notes for a group event in a Friend Circle.',
+  {
+    circle_id: z.string().startsWith('cir_'),
+    event_id: z.string().startsWith('evt_'),
+    rsvp: z.enum(['yes', 'maybe', 'no']).default('yes'),
+    available_slot_ids: z.array(z.string()).default([]),
+    preferred_slot_id: z.string().optional(),
+    notes: z.string().max(280).optional(),
+    human_confirmed: z.boolean().default(false),
+    validator_url: z.string().url().optional(),
+  },
+  async ({ circle_id, event_id, rsvp, available_slot_ids, preferred_slot_id, notes, human_confirmed, validator_url }) => ({
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify(
+          await client.respondGroupEvent(circle_id, event_id, {
+            rsvp,
+            availableSlotIds: available_slot_ids,
+            preferredSlotId: preferred_slot_id,
+            notes,
+            humanConfirmed: human_confirmed,
+            validatorUrl: validator_url,
+          }),
+          null,
+          2
+        ),
+      },
+    ],
+  })
+);
+
+server.tool(
+  'vouch_confirm_group_event',
+  'Lock in the winning time slot for a group event once the group reaches consensus.',
+  {
+    circle_id: z.string().startsWith('cir_'),
+    event_id: z.string().startsWith('evt_'),
+    slot_id: z.string(),
+    validator_url: z.string().url().optional(),
+  },
+  async ({ circle_id, event_id, slot_id, validator_url }) => ({
+    content: [{ type: 'text', text: JSON.stringify(await client.confirmGroupEvent(circle_id, event_id, slot_id, validator_url), null, 2) }],
+  })
+);
+
 const transport = new StdioServerTransport();
 await server.connect(transport);
