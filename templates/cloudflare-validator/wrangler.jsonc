@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "vouch-validator",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/v1/*", "/oauth/*", "/mcp", "/.well-known/*", "/health"]
+  },
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  }
+  // Configure required Secrets in Cloudflare Dashboard -> Workers & Pages -> Settings -> Variables & Secrets:
+  //   - DATABASE_URL              (required: free Neon Postgres connection string, e.g. postgres://...)
+  //   - VOUCH_MASTER_KEY          (recommended: random 32+ char secret for AES-256-GCM key encryption at rest)
+  // Optional overrides:
+  //   - VOUCH_ISSUER              (auto-detected from your *.workers.dev or custom domain if omitted)
+  //   - VOUCH_DISABLE_SAMPLE_DEMO ("true" to disable the built-in Alice & Bob demo accounts)
+}

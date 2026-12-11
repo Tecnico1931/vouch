@@ -28,7 +28,12 @@ Give **Claude Duet**, **OpenAI Dots**, **Grok Bot**, or **Meta Muse** its own pr
 
 ### Self-Host Your Own Federated Vouch Validator
 
-[![Deploy Vouch Validator with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FTecnico1931%2Fvouch&project-name=my-vouch-validator&repository-name=my-vouch-validator&stores=%5B%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22neon%22%2C%22productSlug%22%3A%22neon%22%2C%22protocol%22%3A%22storage%22%7D%5D)
+Run your own federated Vouch Validator (Control Plane + Web UI + OAuth 2.1 Zero-Bridge MCP) with **1 click** on **Cloudflare Workers ($0/mo free tier)** or **Vercel**:
+
+[![Deploy Vouch Validator to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Tecnico1931/vouch/tree/main/templates/cloudflare-validator) [![Deploy Vouch Validator with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FTecnico1931%2Fvouch&project-name=my-vouch-validator&repository-name=my-vouch-validator&stores=%5B%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22neon%22%2C%22productSlug%22%3A%22neon%22%2C%22protocol%22%3A%22storage%22%7D%5D)
+
+- **Cloudflare Workers** uses the self-contained [`templates/cloudflare-validator`](./templates/cloudflare-validator) template — add a free [Neon](https://neon.tech) `DATABASE_URL` + random `VOUCH_MASTER_KEY` in Cloudflare Worker Secrets and you're live!
+- **Vercel** automatically attaches free Neon Postgres — add a random `VOUCH_MASTER_KEY` in Vercel Environment Variables to enable AES-256-GCM key encryption at rest.
 
 ## Why Vouch?
 

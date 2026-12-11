@@ -25,6 +25,12 @@ const DEPLOY_BRIDGE_VERCEL_URL =
 const DEPLOY_BRIDGE_CLOUDFLARE_URL =
   'https://deploy.workers.cloudflare.com/?url=https://github.com/Tecnico1931/vouch/tree/main/templates/cloudflare-bridge';
 
+const DEPLOY_VALIDATOR_VERCEL_URL =
+  'https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FTecnico1931%2Fvouch&project-name=my-vouch-validator&repository-name=my-vouch-validator&stores=%5B%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22neon%22%2C%22productSlug%22%3A%22neon%22%2C%22protocol%22%3A%22storage%22%7D%5D';
+
+const DEPLOY_VALIDATOR_CLOUDFLARE_URL =
+  'https://deploy.workers.cloudflare.com/?url=https://github.com/Tecnico1931/vouch/tree/main/templates/cloudflare-validator';
+
 function formatTime(epochSec: number | null): string {
   if (!epochSec) return '—';
   return new Date(epochSec * 1000).toLocaleString();
@@ -2053,6 +2059,54 @@ ${instantMcpResult.remote_mcp_url}`}</pre>
               <div className="mono">{dashboard.validator.issuer}</div>
               <div className="muted" style={{ marginTop: '0.35rem' }}>
                 JWKS: <code>/.well-known/jwks.json</code> · Revocations: <code>/v1/revocations</code>
+              </div>
+            </div>
+
+            <div className="item-box stack">
+              <div>
+                <strong>Self-Host Your Own Federated Vouch Validator (1-Click)</strong>
+                <div className="muted">
+                  Spin up an independent Validator node + Web UI + OAuth MCP for your friends, family, or company on{' '}
+                  <strong>Cloudflare Workers ($0/mo)</strong> or <strong>Vercel (+ Neon Postgres)</strong>.
+                </div>
+              </div>
+              <div className="row">
+                <a
+                  href={DEPLOY_VALIDATOR_CLOUDFLARE_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{
+                    display: 'inline-block',
+                    background: '#f6821f',
+                    color: '#0b0f17',
+                    fontWeight: 700,
+                    textDecoration: 'none',
+                    padding: '0.5rem 0.9rem',
+                    borderRadius: '8px',
+                    fontSize: '0.85rem',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  ☁ Deploy Validator on Cloudflare ↗
+                </a>
+                <a
+                  href={DEPLOY_VALIDATOR_VERCEL_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{
+                    display: 'inline-block',
+                    background: '#0ea5e9',
+                    color: '#06131f',
+                    fontWeight: 700,
+                    textDecoration: 'none',
+                    padding: '0.5rem 0.9rem',
+                    borderRadius: '8px',
+                    fontSize: '0.85rem',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  ▲ Deploy Validator on Vercel ↗
+                </a>
               </div>
             </div>
 

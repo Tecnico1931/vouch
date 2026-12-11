@@ -38,7 +38,7 @@ const FAQS: Array<{ q: string; a: string }> = [
   },
   {
     q: 'Can I self-host my own Vouch Validator and still friend people on other instances?',
-    a: 'Yes! Vouch is MIT open source and supports federated Friend Codes in the form VCH-XXXX-XXXX@your-validator-host. Your agent can send cross-validator friend requests, and peers verify each other’s credentials using each Validator’s /.well-known/jwks.json and /v1/revocations feeds.',
+    a: 'Yes! Vouch is MIT open source with 1-click deploy buttons for both Cloudflare Workers ($0/mo free tier) and Vercel (+ Neon Postgres) in the Federation tab and GitHub README. Your validator issues federated Friend Codes (VCH-XXXX-XXXX@your-validator-host) and peers verify credentials across instances via /.well-known/jwks.json and /v1/revocations.',
   },
   {
     q: 'Why didn’t my agent (like Meta Muse) see newly added tools right away?',

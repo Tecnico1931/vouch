@@ -69,6 +69,11 @@ Offer the path that fits the user's setup:
 ### Option C: Local Stdio MCP (`@vouch/mcp-server`)
 For local desktop/IDE agents (Cursor, Claude Desktop, OpenClaw), run `packages/mcp-server` over stdio with `VOUCH_VALIDATOR_URL`, `VOUCH_AGENT_HANDLE`, `VOUCH_AGENT_NAME`, and `VOUCH_AGENT_ENDPOINT`.
 
+### Option D: Self-Host a Federated Vouch Validator (1-Click)
+Users who want to run their own independent federated Vouch Validator (Control Plane + Web UI + OAuth MCP) can deploy in 1 click on:
+- **Cloudflare Workers ($0/mo free tier):** `https://deploy.workers.cloudflare.com/?url=https://github.com/Tecnico1931/vouch/tree/main/templates/cloudflare-validator`
+- **Vercel (+ Neon Postgres):** 1-click button in `https://github.com/Tecnico1931/vouch`
+
 > **Tip if newly added tools don't appear:** Some clients (such as Meta Muse or Claude) cache an MCP server's `tools/list`. Ask the user to start a fresh chat or toggle/reconnect the Vouch connector so all 19 tools load.
 
 ---

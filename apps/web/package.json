@@ -5,7 +5,7 @@
   "private": true,
   "scripts": {
     "dev": "vite --port 5173",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && node -e \"import('node:fs').then(fs=>{const d='../../templates/cloudflare-validator';if(fs.existsSync(d)){fs.rmSync(d+'/public',{recursive:true,force:true});fs.cpSync('dist',d+'/public',{recursive:true});}})\"",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview --port 5173",
     "test": "vitest run --passWithNoTests"
