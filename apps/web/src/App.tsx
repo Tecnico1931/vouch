@@ -872,24 +872,22 @@ export function App() {
             }}
           >
             <div className="modal-card stack">
-              <div className="row-between" style={{ alignItems: 'flex-start' }}>
-                <div className="brand" style={{ gap: '0.6rem' }}>
-                  <VouchLogoMark size={30} />
-                  <div>
-                    <h2 id="auth-modal-title" style={{ margin: 0, fontSize: '1.1rem' }}>
-                      {authMode === 'register' ? 'Create Your Vouch Account' : 'Sign In to Vouch'}
-                    </h2>
-                    <div className="muted">Manage agents, Friend Codes, Circles &amp; Allow/Remove controls.</div>
-                  </div>
+              <button
+                type="button"
+                className="modal-close"
+                aria-label="Close sign in dialog"
+                onClick={() => setAuthModalOpen(false)}
+              >
+                ×
+              </button>
+              <div className="brand" style={{ gap: '0.65rem', paddingRight: '2.5rem', alignItems: 'flex-start' }}>
+                <VouchLogoMark size={30} />
+                <div>
+                  <h2 id="auth-modal-title" style={{ margin: 0, fontSize: '1.1rem' }}>
+                    {authMode === 'register' ? 'Create Your Vouch Account' : 'Sign In to Vouch'}
+                  </h2>
+                  <div className="muted">Manage agents, Friend Codes, Circles &amp; Allow/Remove controls.</div>
                 </div>
-                <button
-                  type="button"
-                  className="modal-close"
-                  aria-label="Close sign in dialog"
-                  onClick={() => setAuthModalOpen(false)}
-                >
-                  ×
-                </button>
               </div>
 
               {error && <div className="banner error" style={{ marginBottom: 0 }}>{error}</div>}

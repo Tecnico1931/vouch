@@ -488,6 +488,7 @@ code,
 }
 
 .modal-card {
+  position: relative;
   width: 100%;
   max-width: 440px;
   background: var(--surface);
@@ -498,6 +499,9 @@ code,
 }
 
 .modal-close {
+  position: absolute;
+  top: 1rem;
+  right: 1rem;
   background: transparent;
   border: 1px solid var(--border);
   color: var(--muted);
