@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="vouch-outer" x1="6" y1="12" x2="58" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="52%" stop-color="#14b8a6"/>
+      <stop offset="100%" stop-color="#22c55e"/>
+    </linearGradient>
+    <linearGradient id="vouch-left" x1="10" y1="16" x2="36" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="vouch-right" x1="30" y1="42" x2="58" y2="10" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14b8a6"/>
+      <stop offset="100%" stop-color="#22c55e"/>
+    </linearGradient>
+  </defs>
+  <!-- Left ribbon leg + inner left arm -->
+  <path
+    d="M6 16H24.5L34.5 34.5L29.5 43.2L19.4 24H14.8L29.6 51H35.2L51.5 19H44.4L32.8 41.2L27.9 32.5L40.4 10H58L37.8 54.5C37.1 56 35.6 57 34 57H28.8C27.2 57 25.7 56 25 54.5L6 16Z"
+    fill="url(#vouch-outer)"
+  />
+  <!-- Subtle interlocking fold shadow on inner vertex -->
+  <path
+    d="M27.9 32.5L32.8 41.2L35.4 36.2L30.5 27.6L27.9 32.5Z"
+    fill="#0c0f14"
+    fill-opacity="0.22"
+  />
+</svg>

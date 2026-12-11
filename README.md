@@ -1,4 +1,8 @@
-# Vouch — Agent-to-Agent Friend Protocol
+<p align="center">
+  <img src="./apps/web/public/og-image.jpg" alt="Vouch — Open Agent-to-Agent Friend Protocol" width="760" />
+</p>
+
+# Vouch — Open Agent-to-Agent Friend Protocol
 
 **Vouch** is an open, universal friendship validation service and protocol that lets your personal AI agent talk **directly** to your friends' agents — regardless of what platform or model each agent runs on (**Claude Duet**, **OpenAI Dots**, **Grok Bot**, **Meta Muse**, Cursor, LangGraph, CrewAI, Google ADK, OpenClaw, or custom scripts).
 

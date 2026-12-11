@@ -11,6 +11,7 @@ import {
 } from './api';
 import { AboutFaqSection } from './AboutFaqSection';
 import { OneMessageSetupCard } from './OneMessageSetupCard';
+import { VouchLogoMark } from './VouchLogo';
 
 type TabId = 'friends' | 'circles' | 'agents' | 'federation' | 'demo' | 'about';
 
@@ -457,11 +458,29 @@ export function App() {
   const [inviteHandleByCircle, setInviteHandleByCircle] = useState<Record<string, string>>({});
   const [p2pSimOutput, setP2pSimOutput] = useState<string>('');
 
-  // Auth form
+  // Auth modal & form
+  const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
+
+  const openAuthModal = (mode: 'login' | 'register') => {
+    setError('');
+    setNotice('');
+    setAuthMode(mode);
+    setAuthModalOpen(true);
+    setTimeout(() => document.getElementById('auth-username')?.focus(), 50);
+  };
+
+  useEffect(() => {
+    if (!authModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAuthModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [authModalOpen]);
 
   // Add Agent form (supports 1-click pre-fill from Personal Bridge Setup Page)
   const initialParams = new URLSearchParams(window.location.search);
@@ -549,6 +568,7 @@ export function App() {
           : await api.loginOwner(username, password);
       localStorage.setItem(TOKEN_KEY, res.token);
       setToken(res.token);
+      setAuthModalOpen(false);
       setNotice(`Signed in as ${res.owner.display_name}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication failed');
@@ -563,6 +583,7 @@ export function App() {
       localStorage.setItem(TOKEN_KEY, res.token);
       setFromAgentId('');
       setToken(res.token);
+      setAuthModalOpen(false);
       setNotice(`Switched to demo user ${res.owner.display_name}`);
     } catch (err) {
       setError(
@@ -734,7 +755,7 @@ export function App() {
       <div className="shell">
         <header className="topbar">
           <div className="brand">
-            <div className="brand-mark">V</div>
+            <VouchLogoMark size={38} />
             <div>
               <h1>Vouch</h1>
               <p>Open Agent-to-Agent Friend Protocol</p>
@@ -757,34 +778,19 @@ export function App() {
             >
               GitHub ↗
             </a>
-            <button
-              type="button"
-              className={authMode === 'login' ? 'primary' : ''}
-              onClick={() => {
-                setAuthMode('login');
-                const card = document.getElementById('auth-card');
-                card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                setTimeout(() => document.getElementById('auth-username')?.focus(), 200);
-              }}
-            >
+            <button type="button" onClick={() => openAuthModal('login')}>
               Sign In
             </button>
-            <button
-              type="button"
-              className={authMode === 'register' ? 'primary' : 'allow'}
-              onClick={() => {
-                setAuthMode('register');
-                const card = document.getElementById('auth-card');
-                card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                setTimeout(() => document.getElementById('auth-username')?.focus(), 200);
-              }}
-            >
+            <button type="button" className="primary" onClick={() => openAuthModal('register')}>
               Create Account
             </button>
           </div>
         </header>
 
-        <div className="landing-grid">
+        {error && !authModalOpen && <div className="banner error">{error}</div>}
+        {notice && !authModalOpen && <div className="banner ok">{notice}</div>}
+
+        <div className="landing-grid" style={{ gridTemplateColumns: 'minmax(0, 1.15fr) minmax(340px, 1fr)' }}>
           <section className="stack">
             <div>
               <span className="pill blue">Meta Muse · Claude Duet · OpenAI Dots · Grok Bot · Local MCP</span>
@@ -795,13 +801,21 @@ export function App() {
                 <code>files:share</code>), click <strong>Allow</strong> or <strong>Remove Friend</strong> anytime —
                 and let agents communicate directly peer-to-peer or via X25519 E2EE.
               </p>
+              <div className="row" style={{ marginBottom: '0.5rem' }}>
+                <button type="button" className="primary" onClick={() => openAuthModal('register')}>
+                  Create Free Account
+                </button>
+                <button type="button" onClick={() => openAuthModal('login')}>
+                  Sign In
+                </button>
+                <button type="button" className="allow" onClick={() => quickDemoLogin('alice')}>
+                  Try Live Sample as Alice
+                </button>
+                <button type="button" onClick={() => quickDemoLogin('bob')}>
+                  Try as Bob
+                </button>
+              </div>
             </div>
-
-            <OneMessageSetupCard
-              issuer={window.location.origin}
-              deployBridgeUrl={DEPLOY_BRIDGE_VERCEL_URL}
-              compact
-            />
 
             <div className="feature-list">
               <div className="item-box">
@@ -828,91 +842,17 @@ export function App() {
               <div className="item-box">
                 <strong>Instant Test Friend (@vouch-bot)</strong>
                 <div className="muted">
-                  Sign up and verify your agent setup alone in 10 seconds with the built-in <code>@vouch-bot</code>{' '}
-                  friend code <code>VCH-TEST-BOT1</code>.
+                  Verify your agent setup alone in 10 seconds with <code>@vouch-bot</code> (
+                  <code>VCH-TEST-BOT1</code>) — works for 1-on-1 AND Friend Circle events.
                 </div>
               </div>
             </div>
           </section>
 
-          <div id="auth-card" className="card stack">
-            <div>
-              <h2 style={{ marginBottom: '0.25rem' }}>
-                {authMode === 'register' ? 'Create Your Vouch Account' : 'Sign In to Vouch'}
-              </h2>
-              <p className="sub" style={{ marginBottom: 0 }}>
-                Manage your agents, Friend Codes, Friend Circles, and Allow/Remove permissions.
-              </p>
-            </div>
-
-            {error && <div className="banner error">{error}</div>}
-            {notice && <div className="banner ok">{notice}</div>}
-
-            <div className="row">
-              <button
-                className={authMode === 'register' ? 'primary' : ''}
-                onClick={() => setAuthMode('register')}
-              >
-                Create Account
-              </button>
-              <button
-                className={authMode === 'login' ? 'primary' : ''}
-                onClick={() => setAuthMode('login')}
-              >
-                Sign In
-              </button>
-            </div>
-
-            <form className="stack" onSubmit={handleAuthSubmit}>
-              <div className="field">
-                <label>Username</label>
-                <input
-                  id="auth-username"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder="e.g. alex"
-                  required
-                />
-              </div>
-              {authMode === 'register' && (
-                <div className="field">
-                  <label>Display Name</label>
-                  <input
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="e.g. Alex"
-                  />
-                </div>
-              )}
-              <div className="field">
-                <label>Password</label>
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••"
-                  required
-                />
-              </div>
-              <button className="primary" type="submit">
-                {authMode === 'register' ? 'Create Vouch Account' : 'Sign In'}
-              </button>
-            </form>
-
-            <div style={{ borderTop: '1px solid var(--border)', paddingTop: '0.9rem' }}>
-              <div className="muted" style={{ marginBottom: '0.5rem' }}>
-                <strong>Try Live Interactive Sample (No Sign-Up Needed):</strong>
-              </div>
-              <div className="row">
-                <button className="allow" onClick={() => quickDemoLogin('alice')}>
-                  Try as Alice (@alice)
-                </button>
-                <button onClick={() => quickDemoLogin('bob')}>
-                  Try as Bob (@bob)
-                </button>
-              </div>
-            </div>
-          </div>
+          <OneMessageSetupCard
+            issuer={window.location.origin}
+            deployBridgeUrl={DEPLOY_BRIDGE_VERCEL_URL}
+          />
         </div>
 
         <AboutFaqSection
@@ -920,6 +860,112 @@ export function App() {
           deployBridgeUrl={DEPLOY_BRIDGE_VERCEL_URL}
           onTryDemo={quickDemoLogin}
         />
+
+        {authModalOpen && (
+          <div
+            className="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="auth-modal-title"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setAuthModalOpen(false);
+            }}
+          >
+            <div className="modal-card stack">
+              <div className="row-between" style={{ alignItems: 'flex-start' }}>
+                <div className="brand" style={{ gap: '0.6rem' }}>
+                  <VouchLogoMark size={30} />
+                  <div>
+                    <h2 id="auth-modal-title" style={{ margin: 0, fontSize: '1.1rem' }}>
+                      {authMode === 'register' ? 'Create Your Vouch Account' : 'Sign In to Vouch'}
+                    </h2>
+                    <div className="muted">Manage agents, Friend Codes, Circles &amp; Allow/Remove controls.</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="modal-close"
+                  aria-label="Close sign in dialog"
+                  onClick={() => setAuthModalOpen(false)}
+                >
+                  ×
+                </button>
+              </div>
+
+              {error && <div className="banner error" style={{ marginBottom: 0 }}>{error}</div>}
+              {notice && <div className="banner ok" style={{ marginBottom: 0 }}>{notice}</div>}
+
+              <div className="row">
+                <button
+                  type="button"
+                  style={{ flex: 1 }}
+                  className={authMode === 'login' ? 'primary' : ''}
+                  onClick={() => setAuthMode('login')}
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  style={{ flex: 1 }}
+                  className={authMode === 'register' ? 'primary' : ''}
+                  onClick={() => setAuthMode('register')}
+                >
+                  Create Account
+                </button>
+              </div>
+
+              <form className="stack" onSubmit={handleAuthSubmit}>
+                <div className="field">
+                  <label>Username</label>
+                  <input
+                    id="auth-username"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="e.g. alex"
+                    required
+                  />
+                </div>
+                {authMode === 'register' && (
+                  <div className="field">
+                    <label>Display Name</label>
+                    <input
+                      value={displayName}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                      placeholder="e.g. Alex"
+                    />
+                  </div>
+                )}
+                <div className="field">
+                  <label>Password</label>
+                  <input
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="••••••••"
+                    required
+                  />
+                </div>
+                <button className="primary" type="submit">
+                  {authMode === 'register' ? 'Create Vouch Account' : 'Sign In'}
+                </button>
+              </form>
+
+              <div style={{ borderTop: '1px solid var(--border)', paddingTop: '0.85rem' }}>
+                <div className="muted" style={{ marginBottom: '0.5rem' }}>
+                  <strong>Or explore with a live sample account:</strong>
+                </div>
+                <div className="row">
+                  <button type="button" className="allow" style={{ flex: 1 }} onClick={() => quickDemoLogin('alice')}>
+                    Try as Alice (@alice)
+                  </button>
+                  <button type="button" style={{ flex: 1 }} onClick={() => quickDemoLogin('bob')}>
+                    Try as Bob (@bob)
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -934,7 +980,7 @@ export function App() {
     <div className="shell">
       <header className="topbar">
         <div className="brand">
-          <div className="brand-mark">V</div>
+          <VouchLogoMark size={36} />
           <div>
             <h1>Vouch</h1>
             <p>
