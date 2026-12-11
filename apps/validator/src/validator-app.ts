@@ -45,6 +45,7 @@ export interface ValidatorAppOptions {
   credentialTtlSeconds?: number;
   signingPrivateJwkJson?: string;
   masterKey?: string;
+  enableSampleDemo?: boolean;
   rateLimits?: {
     authMaxPerMinute?: number;
     requestMaxPerMinute?: number;
@@ -312,6 +313,107 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
   }
 
   const vouchBotAgent = await ensureVouchBot();
+
+  // Live Interactive Sample Accounts (Alice & Bob) so any visitor can test Vouch without signing up
+  const DEMO_PASSWORD = 'demo1234';
+
+  async function ensureSampleDemoPair(resetPending = false) {
+    const ensureDemoUserAndAgent = async (
+      username: string,
+      displayName: string,
+      handle: string,
+      agentName: string
+    ) => {
+      let owner = await store.getOwnerByUsername(username);
+      if (!owner) {
+        owner = {
+          id: `own_demo_${username}`,
+          username,
+          display_name: displayName,
+          password_hash: hashPassword(DEMO_PASSWORD),
+          token_hash: sha256Base64Url(generateOwnerToken()),
+          created_at: nowSec(),
+        };
+        try {
+          await store.createOwner(owner);
+        } catch {
+          owner = (await store.getOwnerByUsername(username))!;
+        }
+      }
+
+      let agent = await store.getAgentByHandle(handle);
+      if (!agent) {
+        const sigKeys = await generateAgentKeyPair();
+        const encKeys = generateEncryptionKeyPair();
+        const endpointUrl = `${issuer}/v1/demo/agents/${username}`;
+        const recJwt = await signEndpointRecord({
+          privateJwk: sigKeys.privateJwk,
+          endpointUrl,
+          transports: ['vouch-http', 'a2a-jsonrpc'],
+          seq: 1,
+        });
+        const ts = nowSec();
+        agent = {
+          id: sigKeys.agentId,
+          owner_id: owner.id,
+          is_external: 0,
+          home_validator: issuer,
+          handle,
+          display_name: agentName,
+          public_jwk: JSON.stringify(sigKeys.publicJwk),
+          jkt: sigKeys.jkt,
+          endpoint_url: endpointUrl,
+          agent_card_url: `${endpointUrl}/.well-known/agent-card.json`,
+          endpoint_record_jwt: recJwt,
+          endpoint_seq: 1,
+          transports_json: JSON.stringify(['vouch-http', 'a2a-jsonrpc']),
+          created_at: ts,
+          updated_at: ts,
+        };
+        try {
+          await store.insertAgent(agent);
+          await store.upsertHostedMcpAgent({
+            agent_id: agent.id,
+            mcp_token_hash: sha256Base64Url(generateMcpToken()),
+            enc_public_jwk: JSON.stringify(encKeys.publicJwk),
+            enc_private_jwk: encryptSecretAtRest(JSON.stringify(encKeys.privateJwk), masterKey),
+            sig_private_jwk: encryptSecretAtRest(JSON.stringify(sigKeys.privateJwk), masterKey),
+            created_at: ts,
+          });
+        } catch {
+          agent = (await store.getAgentByHandle(handle))!;
+        }
+      }
+      return { owner, agent };
+    };
+
+    const alice = await ensureDemoUserAndAgent('alice', 'Alice Chen (Sample)', '@alice', "Alice's Personal Agent");
+    const bob = await ensureDemoUserAndAgent('bob', 'Bob Rivera (Sample)', '@bob', "Bob's Personal Agent");
+
+    const open = await store.findOpenFriendshipBetween(bob.agent.id, alice.agent.id);
+    if (resetPending && open) {
+      await store.revokeFriendship(open.id, open.rev_epoch + 1, alice.owner.id, nowSec());
+    }
+    const openAfter = await store.findOpenFriendshipBetween(bob.agent.id, alice.agent.id);
+    if (!openAfter) {
+      try {
+        await createFriendshipRequestCore(bob.owner.id, bob.agent, {
+          from_agent_id: bob.agent.id,
+          target_handle: '@alice',
+          requested_scopes: ['chat', 'calendar:availability', 'files:share'],
+          offered_scopes: ['chat'],
+          intro_note: 'Hey Alice! Can our agents coordinate dinner plans this Friday?',
+        });
+      } catch {
+        // ignore race
+      }
+    }
+    return { alice, bob };
+  }
+
+  if (options.enableSampleDemo) {
+    await ensureSampleDemoPair(false);
+  }
 
   function buildVouchBotReply(params: {
     senderHandle: string;
@@ -2274,6 +2376,186 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
       return await transport.handleRequest(c.req.raw);
     } finally {
       await mcp.close().catch(() => {});
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Interactive Live Sample Demo Routes (Alice & Bob on Hosted Vercel!)
+  // -------------------------------------------------------------------------
+
+  app.post('/v1/demo/reset', async (c) => {
+    const { alice, bob } = await ensureSampleDemoPair(true);
+    return c.json({
+      ok: true,
+      message: 'Reset sample demo: fresh pending friend request from @bob -> @alice is ready for approval.',
+      alice_handle: alice.agent.handle,
+      bob_handle: bob.agent.handle,
+    });
+  });
+
+  app.post('/v1/demo/send', async (c) => {
+    try {
+      const body = z
+        .object({
+          from_handle: HandleSchema,
+          to_handle: HandleSchema,
+          action: ScopeSchema.default('calendar:availability'),
+          text: z.string().default('Are you free for dinner Friday evening?'),
+          a2a: z.boolean().default(false),
+        })
+        .parse(await c.req.json());
+
+      if (!['@alice', '@bob'].includes(body.from_handle) || !['@alice', '@bob'].includes(body.to_handle)) {
+        return c.json({ error: 'Sample console only operates between @alice and @bob' }, 400);
+      }
+
+      const sender = await getAgentByHandle(body.from_handle);
+      const receiver = await getAgentByHandle(body.to_handle);
+      if (!sender || !receiver) {
+        return c.json({ error: 'Sample agents not initialized' }, 404);
+      }
+
+      const friendship = await store.findActiveFriendshipBetween(sender.id, receiver.id);
+      if (!friendship) {
+        return c.json(
+          {
+            ok: false,
+            status: 403,
+            code: 'NO_ACTIVE_FRIENDSHIP',
+            error: `Blocked: ${sender.handle} and ${receiver.handle} are not active friends yet (sign in as Alice and click "Allow Friend", or you just clicked "Remove Friend"!).`,
+          },
+          403
+        );
+      }
+
+      const senderIsA = friendship.agent_a_id === sender.id;
+      const grantedScopes = parseJson<string[]>(
+        senderIsA ? friendship.scopes_b_to_a_json : friendship.scopes_a_to_b_json
+      );
+
+      // Mint a REAL EdDSA Friendship Credential + REAL Ed25519 Proof-of-Possession and verify both!
+      const senderHosted = await store.getHostedMcpAgentById(sender.id);
+      const sigPrivJson = decryptSecretAtRest(senderHosted?.sig_private_jwk ?? null, masterKey);
+      if (!sigPrivJson) {
+        return c.json({ error: 'Demo sender signing key unavailable' }, 500);
+      }
+
+      const { credentialJwt, payload: credPayload } = await issueFriendshipCredential({
+        validatorPrivateJwk: signingKey.privateJwk,
+        validatorKid: signingKey.kid,
+        issuer,
+        friendshipId: friendship.id,
+        subjectAgentId: sender.id,
+        subjectHandle: sender.handle,
+        subjectPublicJwk: parseJson<Ed25519PublicJwk>(sender.public_jwk),
+        audienceAgentId: receiver.id,
+        audienceHandle: receiver.handle,
+        audienceJkt: receiver.jkt,
+        scopes: grantedScopes,
+        revEpoch: friendship.rev_epoch,
+        ttlSeconds: credentialTtlSeconds,
+      });
+
+      const directUrl = `${receiver.endpoint_url}${body.a2a ? '/a2a' : '/vouch/message'}`;
+      const wireBody = body.a2a
+        ? JSON.stringify({
+            jsonrpc: '2.0',
+            id: `demo_${Date.now()}`,
+            method: 'message/send',
+            params: { message: { role: 'user', parts: [{ type: 'text', text: body.text }], metadata: { action: body.action } } },
+          })
+        : JSON.stringify({ action: body.action, text: body.text, timestamp: new Date().toISOString() });
+
+      const proofJwt = await signPopProof({
+        privateJwk: parseJson<Ed25519PrivateJwk>(sigPrivJson),
+        method: 'POST',
+        url: directUrl,
+        body: wireBody,
+        credentialJwt,
+      });
+
+      // Receiver-side cryptographic verification (identical to peer middleware)
+      const verifiedCred = await verifyFriendshipCredential({
+        credentialJwt,
+        jwks: { keys: [signingKey.publicJwk] },
+        expectedIssuer: issuer,
+        expectedAudienceId: receiver.id,
+        expectedAudienceJkt: receiver.jkt,
+      });
+      const verifiedPop = await verifyPopProof({
+        proofJwt,
+        expectedPublicJwk: verifiedCred.sub_jwk,
+        method: 'POST',
+        url: directUrl,
+        body: wireBody,
+        credentialJwt,
+      });
+
+      if (!verifiedCred.scopes.includes(body.action)) {
+        return c.json(
+          {
+            ok: false,
+            status: 403,
+            code: 'INSUFFICIENT_SCOPE',
+            direct_url: directUrl,
+            verified_crypto: {
+              credential_jti: verifiedCred.jti,
+              proof_nonce: verifiedPop.jti,
+              sender: verifiedCred.sub_handle,
+              granted_scopes: verifiedCred.scopes,
+            },
+            error: `${receiver.handle} denied action "${body.action}". Allowed scopes for ${sender.handle}: [${verifiedCred.scopes.join(', ')}]`,
+          },
+          403
+        );
+      }
+
+      const slots =
+        receiver.handle === '@alice'
+          ? ['Friday 7:00 PM – 10:00 PM', 'Saturday 1:00 PM – 4:30 PM']
+          : ['Friday 6:30 PM – 9:30 PM', 'Sunday 11:00 AM – 3:00 PM'];
+
+      const replyText =
+        body.action === 'calendar:availability'
+          ? `${receiver.display_name}: Checked my owner's calendar — open slots are ${slots.join('; ')}.`
+          : body.action === 'files:share'
+            ? `${receiver.display_name}: Accepted direct file exchange from ${sender.handle}.`
+            : `${receiver.display_name}: Hey ${sender.handle}, got "${body.text}" (Ed25519 PoP verified)!`;
+
+      return c.json({
+        ok: true,
+        status: 200,
+        mode: body.a2a ? 'a2a-jsonrpc' : 'vouch-http',
+        direct_url: directUrl,
+        relayed_through_validator: false,
+        verified_crypto: {
+          credential_jti: verifiedCred.jti,
+          friendship_id: verifiedCred.fid,
+          rev_epoch: verifiedCred.rev_epoch,
+          proof_nonce: verifiedPop.jti,
+          sender_agent_id: verifiedCred.sub,
+          receiver_agent_id: verifiedCred.aud,
+          scopes: verifiedCred.scopes,
+        },
+        peer_response: body.a2a
+          ? {
+              jsonrpc: '2.0',
+              result: {
+                status: { state: 'completed' },
+                vouch_verified_peer: verifiedCred.sub_handle,
+                message: { role: 'agent', parts: [{ type: 'text', text: replyText }] },
+              },
+            }
+          : {
+              ok: true,
+              responder: receiver.handle,
+              reply: replyText,
+              ...(body.action === 'calendar:availability' ? { available_slots: slots } : {}),
+            },
+      });
+    } catch (err) {
+      if (err instanceof z.ZodError) return c.json({ error: err.issues[0]?.message ?? 'Invalid input' }, 400);
+      return c.json({ error: err instanceof Error ? err.message : 'Demo send failed' }, 400);
     }
   });
 

@@ -31,6 +31,7 @@ function getValidatorContext(requestUrl: string): Promise<ValidatorContext> {
       issuer: resolveIssuer(requestUrl),
       signingPrivateJwkJson: process.env.VOUCH_SIGNING_PRIVATE_JWK,
       masterKey: process.env.VOUCH_MASTER_KEY,
+      enableSampleDemo: process.env.VOUCH_DISABLE_SAMPLE_DEMO !== 'true',
     }).catch((err) => {
       cachedCtxPromise = null;
       throw err;

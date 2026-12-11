@@ -14,6 +14,7 @@ const { app, store } = await createValidatorApp({
   issuer: ISSUER,
   signingPrivateJwkJson: process.env.VOUCH_SIGNING_PRIVATE_JWK,
   masterKey: process.env.VOUCH_MASTER_KEY,
+  enableSampleDemo: process.env.VOUCH_DISABLE_SAMPLE_DEMO !== 'true',
 });
 
 serve(

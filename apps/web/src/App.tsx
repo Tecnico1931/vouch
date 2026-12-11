@@ -691,34 +691,39 @@ export function App() {
 
   const handleDemoDirectSend = async () => {
     setError('');
+    const fromHandle = demoFromPort === '4102' ? '@bob' : '@alice';
+    const toHandle = demoFromPort === '4102' ? '@alice' : '@bob';
     try {
-      const res = await fetch(`http://localhost:${demoFromPort}/owner/send`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          peer: demoTarget,
-          action: demoAction,
-          text: demoText,
-          a2a: demoUseA2A,
-        }),
+      const { status, data } = await api.demoSend({
+        from_handle: fromHandle,
+        to_handle: toHandle,
+        action: demoAction,
+        text: demoText,
+        a2a: demoUseA2A,
       });
-      const data = await res.json();
       setDemoLogs((prev) => [
         {
           ts: new Date().toLocaleTimeString(),
-          status: data.status ?? res.status,
-          directUrl: data.direct_url ?? `http://localhost:${demoFromPort}`,
+          status: data.status ?? status,
+          directUrl: data.direct_url ?? `${fromHandle} -> ${toHandle}`,
           data,
         },
         ...prev,
       ]);
       await refresh();
     } catch (err) {
-      setError(
-        `Could not reach local demo agent on :${demoFromPort}. Make sure you started "pnpm dev". (${
-          err instanceof Error ? err.message : ''
-        })`
-      );
+      setError(err instanceof Error ? err.message : 'Demo send failed');
+    }
+  };
+
+  const handleDemoReset = async () => {
+    setError('');
+    try {
+      const res = await api.demoReset();
+      setNotice(res.message);
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reset sample demo');
     }
   };
 
@@ -858,11 +863,15 @@ export function App() {
 
             <div style={{ borderTop: '1px solid var(--border)', paddingTop: '0.9rem' }}>
               <div className="muted" style={{ marginBottom: '0.5rem' }}>
-                Running local demo agents? Quick-switch owner:
+                <strong>Try Live Interactive Sample (No Sign-Up Needed):</strong>
               </div>
               <div className="row">
-                <button onClick={() => quickDemoLogin('alice')}>Demo: Sign in as Alice</button>
-                <button onClick={() => quickDemoLogin('bob')}>Demo: Sign in as Bob</button>
+                <button className="allow" onClick={() => quickDemoLogin('alice')}>
+                  Try as Alice (@alice)
+                </button>
+                <button onClick={() => quickDemoLogin('bob')}>
+                  Try as Bob (@bob)
+                </button>
               </div>
             </div>
           </div>
@@ -1693,15 +1702,16 @@ ${instantMcpResult.remote_mcp_url}`}</pre>
         <div className="grid-2">
           <section className="card stack">
             <div>
-              <h2>Live Direct Peer-to-Peer Console</h2>
+              <h2>Live Sample Sandbox: Alice ↔ Bob</h2>
               <p className="sub">
-                Triggers Bob's local agent (<code>:4102</code>) or Alice's local agent (<code>:4101</code>) to send a
-                direct cryptographically signed message straight to the peer — bypassing the Validator entirely.
+                Test the full Vouch cryptographic flow live right here! Every send mints a real EdDSA{' '}
+                <code>X-Vouch-Credential</code> + Ed25519 <code>X-Vouch-Proof</code>, verifies signatures &amp; scopes,
+                and enforces <strong>Allow</strong> / <strong>Remove Friend</strong> in real time.
               </p>
             </div>
 
             <div className="field">
-              <label>Sender Local Demo Agent</label>
+              <label>Sample Sender Agent</label>
               <select
                 value={demoFromPort}
                 onChange={(e) => {
@@ -1710,8 +1720,8 @@ ${instantMcpResult.remote_mcp_url}`}</pre>
                   setDemoTarget(p === '4102' ? '@alice' : '@bob');
                 }}
               >
-                <option value="4102">Bob's Agent (http://localhost:4102) → @alice</option>
-                <option value="4101">Alice's Agent (http://localhost:4101) → @bob</option>
+                <option value="4102">Bob's Sample Agent (@bob) → @alice</option>
+                <option value="4101">Alice's Sample Agent (@alice) → @bob</option>
               </select>
             </div>
 
@@ -1742,9 +1752,12 @@ ${instantMcpResult.remote_mcp_url}`}</pre>
               <span className="muted">Send over A2A JSON-RPC 2.0 (POST /a2a)</span>
             </label>
 
-            <button className="primary" onClick={handleDemoDirectSend}>
-              Send Direct Peer-to-Peer Message
-            </button>
+            <div className="row">
+              <button className="primary" onClick={handleDemoDirectSend}>
+                Send Verified Sample Message
+              </button>
+              <button onClick={handleDemoReset}>Reset Alice &amp; Bob Demo</button>
+            </div>
           </section>
 
           <section className="card">

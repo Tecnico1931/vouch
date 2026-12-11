@@ -278,6 +278,21 @@ export const api = {
       token,
       body: payload,
     }),
+
+  demoReset: () => req<{ ok: boolean; message: string }>('/v1/demo/reset', { method: 'POST' }),
+
+  demoSend: (payload: {
+    from_handle: string;
+    to_handle: string;
+    action: string;
+    text: string;
+    a2a: boolean;
+  }) =>
+    fetch('/v1/demo/send', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then(async (r) => ({ status: r.status, data: await r.json().catch(() => ({})) })),
 };
 
 /**
