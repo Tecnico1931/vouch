@@ -1,0 +1,22 @@
+{
+  "name": "@vouch/mcp-server",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "vouch-mcp": "./dist/index.js"
+  },
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "@vouch/protocol": "workspace:*",
+    "@vouch/sdk": "workspace:*",
+    "zod": "^3.24.2"
+  }
+}

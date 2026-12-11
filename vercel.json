@@ -1,0 +1,22 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "services": {
+    "web": {
+      "root": "apps/web",
+      "rewrites": [
+        { "source": "/(.*)", "destination": "/index.html" }
+      ]
+    },
+    "validator": {
+      "root": "apps/validator",
+      "entrypoint": "src/index.ts"
+    }
+  },
+  "rewrites": [
+    { "source": "/v1/(.*)", "destination": { "service": "validator" } },
+    { "source": "/mcp", "destination": { "service": "validator" } },
+    { "source": "/.well-known/(.*)", "destination": { "service": "validator" } },
+    { "source": "/health", "destination": { "service": "validator" } },
+    { "source": "/(.*)", "destination": { "service": "web" } }
+  ]
+}

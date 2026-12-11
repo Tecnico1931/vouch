@@ -1,0 +1,20 @@
+{
+  "name": "@vouch/demo-agents",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "tsx src/dev.ts",
+    "demo:e2e": "tsx src/e2e-demo.ts",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.14.1",
+    "@vouch/protocol": "workspace:*",
+    "@vouch/sdk": "workspace:*",
+    "@vouch/validator": "workspace:*",
+    "hono": "^4.7.6"
+  }
+}

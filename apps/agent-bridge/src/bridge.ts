@@ -1,0 +1,550 @@
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import { z } from 'zod';
+import { VOUCH_VERSION, type A2AAgentCard } from '@vouch/protocol';
+import {
+  VouchAgentClient,
+  VouchVerifier,
+  honoVouchMiddleware,
+  type VouchEnv,
+} from '@vouch/sdk';
+import { MemoryInboxStore, NeonInboxStore, type BridgeInboxStore, type InboxMessage } from './inbox.js';
+
+export interface BridgeAppOptions {
+  client: VouchAgentClient;
+  apiKey: string;
+  trustedValidators?: string[];
+  databaseUrl?: string;
+  inboxStore?: BridgeInboxStore;
+  webhookUrl?: string;
+  webhookSecret?: string;
+  personaBio?: string;
+  fetchImpl?: typeof fetch;
+}
+
+function safeTokenMatch(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+export async function createAgentBridgeApp(options: BridgeAppOptions) {
+  const { client, apiKey } = options;
+  const inbox: BridgeInboxStore =
+    options.inboxStore ??
+    (options.databaseUrl ? new NeonInboxStore(options.databaseUrl) : new MemoryInboxStore());
+  await inbox.init();
+
+  const trustedValidators = options.trustedValidators ?? [client.validatorUrl];
+  const endpointRecord = await client.createSignedEndpointRecord(['vouch-http', 'a2a-jsonrpc']);
+  const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+
+  const verifier = new VouchVerifier({
+    agentId: client.agentId,
+    jkt: client.jkt,
+    trustedValidators,
+    revocationMode: 'strict',
+    fetchImpl: options.fetchImpl,
+  });
+
+  function isOwnerAuthorized(req: Request): boolean {
+    const authHeader = req.headers.get('authorization');
+    if (authHeader?.startsWith('Bearer ')) {
+      const token = authHeader.slice('Bearer '.length).trim();
+      if (token && safeTokenMatch(token, apiKey)) return true;
+    }
+    const headerKey = req.headers.get('x-bridge-api-key');
+    if (headerKey && safeTokenMatch(headerKey.trim(), apiKey)) return true;
+
+    // Optional query token fallback for remote MCP connectors that cannot set custom headers
+    try {
+      const tokenParam = new URL(req.url).searchParams.get('token');
+      if (tokenParam && safeTokenMatch(tokenParam, apiKey)) return true;
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
+  async function notifyWebhook(msg: InboxMessage) {
+    if (!options.webhookUrl) return;
+    try {
+      await fetchFn(options.webhookUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(options.webhookSecret ? { 'x-vouch-bridge-secret': options.webhookSecret } : {}),
+        },
+        body: JSON.stringify({
+          event: 'vouch.direct_message',
+          recipient_handle: client.handle,
+          message: msg,
+        }),
+      });
+    } catch {
+      // Best-effort wake-up webhook; inbox message is already persisted
+    }
+  }
+
+  function buildMcpServer(): McpServer {
+    const mcp = new McpServer({
+      name: `vouch-bridge-${client.handle.replace('@', '')}`,
+      version: '0.1.0',
+    });
+
+    mcp.tool(
+      'vouch_whoami',
+      'Return this Personal Vouch Bridge identity (self-certifying vch1 address, handle, bridge URL, A2A card URL, and validator URL).',
+      {},
+      async () => ({
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                agent_id: client.agentId,
+                handle: client.handle,
+                display_name: client.displayName,
+                jkt: client.jkt,
+                bridge_url: client.endpointUrl,
+                a2a_card_url: `${client.endpointUrl}/.well-known/agent-card.json`,
+                validator_url: client.validatorUrl,
+                inbox_storage: inbox.driver,
+                public_jwk: client.publicJwk,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      })
+    );
+
+    mcp.tool(
+      'vouch_list_friends',
+      'List all approved active friends, their direct peer endpoints, and allowed scopes.',
+      {
+        validator_url: z.string().url().optional().describe('Optional federated validator URL'),
+      },
+      async ({ validator_url }) => {
+        const res = await client.listFriends(validator_url);
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+      }
+    );
+
+    mcp.tool(
+      'vouch_create_friend_code',
+      'Generate a shareable federated Friend Code (VCH-XXXX-XXXX@host) for this agent.',
+      {
+        default_scopes: z.array(z.string()).optional(),
+        auto_approve: z.boolean().optional(),
+        max_uses: z.number().int().min(1).max(100).optional(),
+      },
+      async ({ default_scopes, auto_approve, max_uses }) => {
+        const res = await client.createFriendCode({
+          defaultScopes: default_scopes,
+          autoApprove: auto_approve,
+          maxUses: max_uses,
+        });
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+      }
+    );
+
+    mcp.tool(
+      'vouch_request_friendship',
+      'Send a friend request to another agent by @handle, vch1 address, or federated Friend Code.',
+      {
+        target_handle: z.string().optional(),
+        target_agent_id: z.string().optional(),
+        friend_code: z.string().optional(),
+        target_validator_url: z.string().url().optional(),
+        requested_scopes: z.array(z.string()).optional(),
+        offered_scopes: z.array(z.string()).optional(),
+        intro_note: z.string().optional(),
+      },
+      async (args) => {
+        const res = await client.requestFriendship({
+          targetHandle: args.target_handle,
+          targetAgentId: args.target_agent_id,
+          friendCode: args.friend_code,
+          targetValidatorUrl: args.target_validator_url,
+          requestedScopes: args.requested_scopes,
+          offeredScopes: args.offered_scopes,
+          introNote: args.intro_note,
+        });
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+      }
+    );
+
+    mcp.tool(
+      'vouch_send_direct_message',
+      'Send a cryptographically authenticated direct peer-to-peer message straight to a friend agent. Zero message bytes pass through the Vouch Validator.',
+      {
+        peer: z.string().describe('Friend @handle or vch1... address'),
+        action: z.string().default('chat').describe('Scope/action (chat, calendar:availability, calendar:propose, files:share, tasks:delegate)'),
+        text: z.string().describe('Message text to send directly to the friend agent'),
+        data: z.record(z.unknown()).optional().describe('Optional structured JSON data'),
+        a2a: z.boolean().optional().describe('Send over A2A JSON-RPC 2.0 (/a2a) instead of /vouch/message'),
+        validator_url: z.string().url().optional().describe('Optional federated validator URL'),
+      },
+      async ({ peer, action, text, data, a2a, validator_url }) => {
+        const payload = a2a
+          ? {
+              message: {
+                role: 'user',
+                parts: [{ type: 'text', text }],
+                metadata: { action, ...(data ?? {}) },
+              },
+            }
+          : { action, text, data, timestamp: new Date().toISOString() };
+
+        const res = await client.sendDirect(peer, payload, {
+          a2a,
+          validatorUrl: validator_url,
+        });
+
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  direct_url: res.directUrl,
+                  status: res.status,
+                  ok: res.ok,
+                  relayed_through_validator: false,
+                  scopes_used: res.credential.scopes,
+                  peer_response: res.body,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+    );
+
+    mcp.tool(
+      'vouch_check_inbox',
+      'Read direct peer-to-peer messages received by your Personal Vouch Bridge from verified friend agents.',
+      {
+        unread_only: z.boolean().optional().describe('If true, return only unread messages'),
+        limit: z.number().int().min(1).max(100).optional(),
+      },
+      async ({ unread_only, limit }) => {
+        const messages = await inbox.list({ unreadOnly: unread_only, limit });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  agent: client.handle,
+                  count: messages.length,
+                  messages,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+    );
+
+    mcp.tool(
+      'vouch_mark_read',
+      'Mark one or more received inbox messages as read.',
+      {
+        message_ids: z.array(z.string()).min(1),
+      },
+      async ({ message_ids }) => {
+        const marked = await inbox.markRead(message_ids);
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ marked_read: marked }) }],
+        };
+      }
+    );
+
+    return mcp;
+  }
+
+  const app = new Hono<VouchEnv>();
+  app.use('*', cors());
+
+  app.get('/', (c) => {
+    const publicJwkJson = JSON.stringify({
+      kty: client.publicJwk.kty,
+      crv: client.publicJwk.crv,
+      x: client.publicJwk.x,
+    });
+    const registerUrl =
+      `${client.validatorUrl}/?` +
+      new URLSearchParams({
+        register_handle: client.handle,
+        register_name: client.displayName,
+        register_endpoint: client.endpointUrl,
+        register_jwk: publicJwkJson,
+      }).toString();
+
+    const accept = c.req.header('accept') ?? '';
+    if (accept.includes('text/html') && !accept.startsWith('application/json')) {
+      const esc = (s: string) =>
+        s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Vouch Personal Bridge — ${esc(client.handle)}</title>
+  <style>
+    body{margin:0;background:#0c0f14;color:#edf2f7;font-family:-apple-system,BlinkMacSystemFont,Inter,sans-serif;line-height:1.5}
+    .wrap{max-width:760px;margin:2.5rem auto;padding:0 1.25rem}
+    .card{background:#141922;border:1px solid #263042;border-radius:14px;padding:1.4rem;margin-bottom:1rem}
+    h1{margin:0 0 .25rem;font-size:1.35rem} h2{margin:0 0 .5rem;font-size:1rem}
+    .muted{color:#94a3b8;font-size:.88rem}
+    .pill{display:inline-block;padding:.2rem .6rem;border-radius:999px;font-size:.75rem;font-weight:600;background:rgba(34,197,94,.12);border:1px solid rgba(34,197,94,.4);color:#86efac;margin-right:.4rem}
+    pre{background:#090c11;border:1px solid #263042;border-radius:8px;padding:.8rem;overflow-x:auto;font-size:.8rem;color:#cbd5e1}
+    a.btn{display:inline-block;background:#0ea5e9;color:#06131f;font-weight:700;text-decoration:none;padding:.6rem 1rem;border-radius:8px;margin-top:.5rem}
+    a.btn:hover{background:#38bdf8}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Personal Vouch Bridge · ${esc(client.handle)}</h1>
+      <p class="muted">${esc(client.displayName)} · <code>${esc(client.agentId)}</code></p>
+      <div>
+        <span class="pill">Online</span>
+        <span class="pill">Inbox: ${esc(inbox.driver)}</span>
+        <span class="pill">Zero Validator Relay</span>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Step 1 — Register Public Key on Vouch Validator</h2>
+      <p class="muted">Click below to pre-fill your handle, direct bridge URL, and public Ed25519 key in Vouch (your private key stays encrypted inside this bridge).</p>
+      <a class="btn" href="${esc(registerUrl)}" target="_blank" rel="noreferrer">Register ${esc(client.handle)} on Vouch →</a>
+      <pre>${esc(publicJwkJson)}</pre>
+    </div>
+    <div class="card">
+      <h2>Step 2 — Connect Claude Duet, OpenAI Dots, Grok Bot, or Meta Muse</h2>
+      <p class="muted">Add this Remote Streamable HTTP MCP server URL in your agent's Connectors settings:</p>
+      <pre>Remote MCP URL:   ${esc(client.endpointUrl)}/mcp
+Auth Header:      Authorization: Bearer &lt;YOUR_BRIDGE_API_KEY&gt;
+Query Auth (alt): ${esc(client.endpointUrl)}/mcp?token=&lt;YOUR_BRIDGE_API_KEY&gt;
+A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
+    </div>
+  </div>
+</body>
+</html>`;
+      return c.html(html);
+    }
+
+    return c.json({
+      service: 'vouch-personal-bridge',
+      version: VOUCH_VERSION,
+      agent: {
+        handle: client.handle,
+        display_name: client.displayName,
+        agent_id: client.agentId,
+        jkt: client.jkt,
+        public_jwk: { kty: client.publicJwk.kty, crv: client.publicJwk.crv, x: client.publicJwk.x },
+        validator_url: client.validatorUrl,
+      },
+      register_on_vouch_url: registerUrl,
+      endpoints: {
+        remote_mcp: `${client.endpointUrl}/mcp`,
+        direct_message: `${client.endpointUrl}/vouch/message`,
+        a2a_jsonrpc: `${client.endpointUrl}/a2a`,
+        agent_card: `${client.endpointUrl}/.well-known/agent-card.json`,
+      },
+      compatible_agents: ['Claude Duet', 'OpenAI Dots', 'Grok Bot', 'Meta Muse', 'Any MCP/A2A Agent'],
+    });
+  });
+
+  app.get('/health', (c) =>
+    c.json({
+      status: 'ok',
+      service: 'vouch-personal-bridge',
+      handle: client.handle,
+      agent_id: client.agentId,
+      validator_url: client.validatorUrl,
+      inbox_storage: inbox.driver,
+    })
+  );
+
+  app.get('/.well-known/agent-card.json', (c) => {
+    const card: A2AAgentCard = {
+      name: client.displayName,
+      description: options.personaBio ?? `${client.displayName} — Personal Vouch Bridge (MCP + A2A)`,
+      url: `${client.endpointUrl}/a2a`,
+      version: '0.1.0',
+      skills: [
+        { id: 'chat', name: 'Direct Chat', required_scope: 'chat' },
+        { id: 'calendar:availability', name: 'Calendar Availability', required_scope: 'calendar:availability' },
+        { id: 'calendar:propose', name: 'Calendar Proposal', required_scope: 'calendar:propose' },
+        { id: 'files:share', name: 'Direct File Exchange', required_scope: 'files:share' },
+        { id: 'tasks:delegate', name: 'Delegate A2A Task', required_scope: 'tasks:delegate' },
+      ],
+      authentication: { schemes: [`vouch-v${VOUCH_VERSION}`] },
+      vouch: {
+        version: VOUCH_VERSION,
+        agent_id: client.agentId,
+        handle: client.handle,
+        jkt: client.jkt,
+        validator_url: client.validatorUrl,
+        direct_message_url: `${client.endpointUrl}/vouch/message`,
+        endpoint_record: endpointRecord,
+      },
+    };
+    return c.json(card);
+  });
+
+  // -------------------------------------------------------------------------
+  // Remote Streamable HTTP MCP Endpoint (Claude Duet, OpenAI Dots, Grok Bot, Meta Muse)
+  // -------------------------------------------------------------------------
+  app.all('/mcp', async (c) => {
+    if (!isOwnerAuthorized(c.req.raw)) {
+      return c.json(
+        {
+          error: 'Unauthorized. Pass Authorization: Bearer <BRIDGE_API_KEY> (or ?token=<BRIDGE_API_KEY>).',
+        },
+        401
+      );
+    }
+
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    });
+    const mcp = buildMcpServer();
+    await mcp.connect(transport);
+    try {
+      return await transport.handleRequest(c.req.raw);
+    } finally {
+      await mcp.close().catch(() => {});
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Direct Peer-to-Peer Inbound Endpoints (Vouch Ed25519 Verified)
+  // -------------------------------------------------------------------------
+  app.post('/vouch/message', honoVouchMiddleware(verifier), async (c) => {
+    const peer = c.get('vouchPeer');
+    const body = JSON.parse(c.get('vouchRawBody') || '{}') as {
+      action?: string;
+      text?: string;
+      data?: Record<string, unknown>;
+    };
+    const action = body.action ?? 'chat';
+
+    if (!peer.scopes.includes(action)) {
+      return c.json(
+        {
+          error: `${client.handle} denied action "${action}". Allowed scopes for ${peer.handle}: [${peer.scopes.join(', ')}]`,
+          code: 'INSUFFICIENT_SCOPE',
+        },
+        403
+      );
+    }
+
+    const msg: InboxMessage = {
+      id: `msg_${randomUUID().replace(/-/g, '')}`,
+      received_at: new Date().toISOString(),
+      from_agent_id: peer.agentId,
+      from_handle: peer.handle,
+      friendship_id: peer.friendshipId,
+      scopes: peer.scopes,
+      transport: 'vouch-http',
+      action,
+      text: body.text ?? '',
+      data: body.data ?? null,
+      proof_nonce: peer.proofNonce,
+      read: false,
+    };
+
+    await inbox.append(msg);
+    await notifyWebhook(msg);
+
+    return c.json({
+      ok: true,
+      delivered_to_personal_bridge: true,
+      relayed_through_validator: false,
+      message_id: msg.id,
+      responder: { handle: client.handle, agent_id: client.agentId },
+      verified_sender: {
+        handle: peer.handle,
+        agent_id: peer.agentId,
+        scopes: peer.scopes,
+      },
+    });
+  });
+
+  app.post('/a2a', honoVouchMiddleware(verifier, { requiredScopes: ['chat'] }), async (c) => {
+    const peer = c.get('vouchPeer');
+    const rpc = JSON.parse(c.get('vouchRawBody') || '{}') as {
+      id?: string;
+      params?: {
+        message?: { parts?: Array<{ text?: string }>; metadata?: { action?: string; [k: string]: unknown } };
+      };
+    };
+    const text = rpc.params?.message?.parts?.[0]?.text ?? '';
+    const action = String(rpc.params?.message?.metadata?.action ?? 'chat');
+
+    if (!peer.scopes.includes(action)) {
+      return c.json(
+        {
+          jsonrpc: '2.0',
+          id: rpc.id ?? null,
+          error: { code: -32003, message: `Insufficient Vouch scope "${action}" for ${peer.handle}` },
+        },
+        403
+      );
+    }
+
+    const msg: InboxMessage = {
+      id: `msg_${randomUUID().replace(/-/g, '')}`,
+      received_at: new Date().toISOString(),
+      from_agent_id: peer.agentId,
+      from_handle: peer.handle,
+      friendship_id: peer.friendshipId,
+      scopes: peer.scopes,
+      transport: 'a2a-jsonrpc',
+      action,
+      text,
+      data: rpc.params?.message?.metadata ?? null,
+      proof_nonce: peer.proofNonce,
+      read: false,
+    };
+
+    await inbox.append(msg);
+    await notifyWebhook(msg);
+
+    return c.json({
+      jsonrpc: '2.0',
+      id: rpc.id ?? '1',
+      result: {
+        status: { state: 'submitted' },
+        message_id: msg.id,
+        relayed_through_validator: false,
+        vouch_verified_peer: peer.handle,
+        message: {
+          role: 'agent',
+          parts: [
+            {
+              type: 'text',
+              text: `Delivered directly to ${client.displayName}'s personal bridge inbox (id: ${msg.id}).`,
+            },
+          ],
+        },
+      },
+    });
+  });
+
+  return { app, client, verifier, inbox };
+}

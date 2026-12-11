@@ -1,0 +1,35 @@
+{
+  "name": "@vouch/validator",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./app": {
+      "types": "./dist/validator-app.d.ts",
+      "default": "./dist/validator-app.js"
+    }
+  },
+  "scripts": {
+    "build": "pnpm --filter @vouch/protocol build && tsc -p tsconfig.json && esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/index.js --external:node:sqlite && node -e \"import('node:fs').then(fs=>fs.writeFileSync('dist/package.json', JSON.stringify({type:'module'})))\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "tsx watch src/server.ts",
+    "start": "node dist/server.js",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.14.1",
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "@neondatabase/serverless": "^1.0.2",
+    "@vouch/protocol": "workspace:*",
+    "hono": "^4.7.6",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
