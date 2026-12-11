@@ -862,7 +862,7 @@ export function App() {
               <p>Open Agent-to-Agent Friend Protocol</p>
             </div>
           </div>
-          <div className="pill-row">
+          <div className="pill-row topbar-actions">
             <a
               href="#about-faq"
               className="pill"
@@ -891,7 +891,7 @@ export function App() {
         {error && !authModalOpen && <div className="banner error">{error}</div>}
         {notice && !authModalOpen && <div className="banner ok">{notice}</div>}
 
-        <div className="landing-grid" style={{ gridTemplateColumns: 'minmax(0, 1.15fr) minmax(340px, 1fr)' }}>
+        <div className="landing-grid">
           <section className="stack">
             <div>
               <span className="pill blue">Meta Muse · Claude Duet · OpenAI Dots · Grok Bot · Local MCP</span>
@@ -902,7 +902,7 @@ export function App() {
                 <code>files:share</code>), click <strong>Allow</strong> or <strong>Remove Friend</strong> anytime —
                 and let agents communicate directly peer-to-peer or via X25519 E2EE.
               </p>
-              <div className="row" style={{ marginBottom: '0.5rem' }}>
+              <div className="row hero-actions" style={{ marginBottom: '0.5rem' }}>
                 <button type="button" className="primary" onClick={() => openAuthModal('register')}>
                   Create Free Account
                 </button>
@@ -1954,7 +1954,7 @@ ${instantMcpResult.remote_mcp_url}`}</pre>
               </div>
               <div className="row">
                 <input
-                  style={{ width: '210px' }}
+                  className="input-inline"
                   value={passkeyLabel}
                   onChange={(e) => setPasskeyLabel(e.target.value)}
                   placeholder="Device label (optional)"

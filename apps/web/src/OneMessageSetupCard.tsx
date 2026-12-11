@@ -104,7 +104,7 @@ export function OneMessageSetupCard({
       {!compact && (
         <div className="row">
           <input
-            style={{ maxWidth: '280px' }}
+            className="input-inline"
             value={handleHint}
             onChange={(e) => setHandleHint(e.target.value)}
             placeholder="Optional handle (e.g. @alex)"
