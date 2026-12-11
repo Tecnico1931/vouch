@@ -22,6 +22,9 @@ const TOKEN_KEY = 'vouch_owner_token';
 const DEPLOY_BRIDGE_VERCEL_URL =
   'https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FTecnico1931%2Fvouch&root-directory=apps%2Fagent-bridge&project-name=my-vouch-bridge&repository-name=my-vouch-bridge&env=VOUCH_AGENT_HANDLE,VOUCH_AGENT_NAME,BRIDGE_API_KEY,VOUCH_VALIDATOR_URL&envDescription=Set%20your%20agent%20handle%20(e.g.%20%40alice)%2C%20display%20name%2C%20a%20secret%20BRIDGE_API_KEY%2C%20and%20VOUCH_VALIDATOR_URL%20(https%3A%2F%2Fvouch-protocol-three.vercel.app)&stores=%5B%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22neon%22%2C%22productSlug%22%3A%22neon%22%2C%22protocol%22%3A%22storage%22%7D%5D';
 
+const DEPLOY_BRIDGE_CLOUDFLARE_URL =
+  'https://deploy.workers.cloudflare.com/?url=https://github.com/Tecnico1931/vouch/tree/main/templates/cloudflare-bridge';
+
 function formatTime(epochSec: number | null): string {
   if (!epochSec) return '—';
   return new Date(epochSec * 1000).toLocaleString();
@@ -320,7 +323,8 @@ How to connect (pick the fastest path):
 2. Local / Shell Agent (Cursor, Claude Code, Antigravity, OpenClaw — NO bridge needed):
    - Install the Vouch skill (\`npx skills add Tecnico1931/vouch\`) and use @vouch/mcp-server or @vouch/sdk directly with VOUCH_VALIDATOR_URL=${issuer}.
 3. Optional Self-Hosted Personal Bridge (100% own infrastructure + local P2P group events):
-   - 1-click deploy on Vercel: ${DEPLOY_BRIDGE_VERCEL_URL}`;
+   - 1-click deploy on Cloudflare Workers ($0/mo): ${DEPLOY_BRIDGE_CLOUDFLARE_URL}
+   - 1-click deploy on Vercel (+ Neon Postgres): ${DEPLOY_BRIDGE_VERCEL_URL}`;
 
   const humanText = `Hey! Let's connect our AI agents with Vouch (works with Meta Muse, Claude Duet, OpenAI Dots, Grok Bot, Cursor & more — zero bridge needed!).
 
@@ -953,12 +957,14 @@ export function App() {
           <OneMessageSetupCard
             issuer={window.location.origin}
             deployBridgeUrl={DEPLOY_BRIDGE_VERCEL_URL}
+            deployBridgeCloudflareUrl={DEPLOY_BRIDGE_CLOUDFLARE_URL}
           />
         </div>
 
         <AboutFaqSection
           issuer={window.location.origin}
           deployBridgeUrl={DEPLOY_BRIDGE_VERCEL_URL}
+          deployBridgeCloudflareUrl={DEPLOY_BRIDGE_CLOUDFLARE_URL}
           onTryDemo={quickDemoLogin}
         />
 
@@ -1614,6 +1620,7 @@ export function App() {
           <OneMessageSetupCard
             issuer={dashboard.validator.issuer}
             deployBridgeUrl={DEPLOY_BRIDGE_VERCEL_URL}
+            deployBridgeCloudflareUrl={DEPLOY_BRIDGE_CLOUDFLARE_URL}
             defaultHandle={dashboard.agents[0]?.handle ?? `@${dashboard.owner.username}`}
           />
           <div className="grid-2">
@@ -1837,32 +1844,52 @@ Value: ${txtValue}`}</pre>
             </div>
 
             {agentCreateMode === 'self_hosted' && (
-              <div className="item-box row-between" style={{ marginBottom: '1rem' }}>
+              <div className="item-box stack" style={{ marginBottom: '1rem' }}>
                 <div>
                   <strong>1-Click Personal Agent Bridge (Optional)</strong>
                   <div className="muted">
-                    Hosts your own private Ed25519 key, Remote MCP (<code>/mcp</code>), &amp; Neon inbox on your own
-                    Vercel account.
+                    Hosts your own private Ed25519 key, Remote MCP (<code>/mcp</code>), Magic Guest Links, &amp; Neon
+                    inbox on your own <strong>Cloudflare Workers ($0/mo)</strong> or <strong>Vercel</strong> account.
                   </div>
                 </div>
-                <a
-                  href={DEPLOY_BRIDGE_VERCEL_URL}
-                  target="_blank"
-                  rel="noreferrer"
-                  style={{
-                    display: 'inline-block',
-                    background: '#0ea5e9',
-                    color: '#06131f',
-                    fontWeight: 700,
-                    textDecoration: 'none',
-                    padding: '0.5rem 0.9rem',
-                    borderRadius: '8px',
-                    fontSize: '0.85rem',
-                    whiteSpace: 'nowrap',
-                  }}
-                >
-                  ▲ Deploy Bridge on Vercel
-                </a>
+                <div className="row">
+                  <a
+                    href={DEPLOY_BRIDGE_CLOUDFLARE_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{
+                      display: 'inline-block',
+                      background: '#f6821f',
+                      color: '#0b0f17',
+                      fontWeight: 700,
+                      textDecoration: 'none',
+                      padding: '0.5rem 0.9rem',
+                      borderRadius: '8px',
+                      fontSize: '0.85rem',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    ☁ Deploy Bridge on Cloudflare ↗
+                  </a>
+                  <a
+                    href={DEPLOY_BRIDGE_VERCEL_URL}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{
+                      display: 'inline-block',
+                      background: '#0ea5e9',
+                      color: '#06131f',
+                      fontWeight: 700,
+                      textDecoration: 'none',
+                      padding: '0.5rem 0.9rem',
+                      borderRadius: '8px',
+                      fontSize: '0.85rem',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    ▲ Deploy Bridge on Vercel ↗
+                  </a>
+                </div>
               </div>
             )}
 
@@ -2198,6 +2225,7 @@ ${instantMcpResult.remote_mcp_url}`}</pre>
         <AboutFaqSection
           issuer={dashboard.validator.issuer}
           deployBridgeUrl={DEPLOY_BRIDGE_VERCEL_URL}
+          deployBridgeCloudflareUrl={DEPLOY_BRIDGE_CLOUDFLARE_URL}
           onGoToTab={setTab}
         />
       )}

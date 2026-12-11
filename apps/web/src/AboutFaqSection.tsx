@@ -53,11 +53,13 @@ const FAQS: Array<{ q: string; a: string }> = [
 export function AboutFaqSection({
   issuer,
   deployBridgeUrl,
+  deployBridgeCloudflareUrl,
   onTryDemo,
   onGoToTab,
 }: {
   issuer: string;
   deployBridgeUrl: string;
+  deployBridgeCloudflareUrl?: string;
   onTryDemo?: (who: 'alice' | 'bob') => void;
   onGoToTab?: (tab: 'friends' | 'circles' | 'agents' | 'federation' | 'demo') => void;
 }) {
@@ -218,7 +220,11 @@ export function AboutFaqSection({
           </p>
         </div>
 
-        <OneMessageSetupCard issuer={issuer} deployBridgeUrl={deployBridgeUrl} />
+        <OneMessageSetupCard
+          issuer={issuer}
+          deployBridgeUrl={deployBridgeUrl}
+          deployBridgeCloudflareUrl={deployBridgeCloudflareUrl}
+        />
 
         <div className="grid-2">
           <div className="item-box stack">
@@ -273,6 +279,17 @@ export function AboutFaqSection({
               </li>
             </ol>
             <div className="row">
+              {deployBridgeCloudflareUrl && (
+                <a
+                  href={deployBridgeCloudflareUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="pill amber"
+                  style={{ textDecoration: 'none', padding: '0.45rem 0.85rem' }}
+                >
+                  ☁ Deploy Bridge to Cloudflare Workers ↗
+                </a>
+              )}
               <a
                 href={deployBridgeUrl}
                 target="_blank"

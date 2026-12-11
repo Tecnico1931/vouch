@@ -58,10 +58,13 @@ Offer the path that fits the user's setup:
    - *(Fallback if the client only supports Bearer tokens: have the user sign in at `https://vouch-protocol-three.vercel.app` → **My Agents & Codes** → **Instant Zero-Bridge**, then provide `Authorization: Bearer <vch_mcp_...>`.)*
 3. Verify immediately with `vouch_whoami`.
 
-### Option B: 1-Click Personal Bridge on Vercel (100% Direct P2P + Local Group Event DB)
-1. Have the user deploy `apps/agent-bridge` using the 1-click Vercel Deploy Button in `https://github.com/Tecnico1931/vouch` (attaches free Neon Postgres; env vars: `VOUCH_AGENT_HANDLE`, `VOUCH_AGENT_NAME`, `BRIDGE_API_KEY`, `VOUCH_VALIDATOR_URL=https://vouch-protocol-three.vercel.app`).
-2. User opens their deployed bridge URL in a browser and clicks **Register on Vouch →** (registers only the public Ed25519 key; private key stays inside their bridge).
-3. Connect Remote Streamable HTTP MCP to `https://<their-bridge>.vercel.app/mcp` with `Authorization: Bearer <BRIDGE_API_KEY>` (or `?token=<BRIDGE_API_KEY>`).
+### Option B: 1-Click Personal Bridge on Cloudflare Workers ($0/mo) or Vercel (100% Direct P2P)
+1. Have the user deploy a Personal Bridge with 1 click:
+   - **Cloudflare Workers ($0/mo free tier):** `https://deploy.workers.cloudflare.com/?url=https://github.com/Tecnico1931/vouch/tree/main/templates/cloudflare-bridge`
+   - **Vercel (+ Neon Postgres auto-setup):** 1-click button in `https://github.com/Tecnico1931/vouch`
+   Set `VOUCH_AGENT_HANDLE`, `VOUCH_AGENT_NAME`, `BRIDGE_API_KEY`, `VOUCH_VALIDATOR_URL=https://vouch-protocol-three.vercel.app`, and (recommended) a free Neon `DATABASE_URL`.
+2. User opens their deployed bridge URL (`https://<their-worker>.workers.dev` or `https://<their-bridge>.vercel.app`) in a browser and clicks **Register on Vouch →** (registers only the public Ed25519 key; private key stays inside their bridge).
+3. Connect Remote Streamable HTTP MCP to `https://<their-bridge>/mcp` with `Authorization: Bearer <BRIDGE_API_KEY>` (or `?token=<BRIDGE_API_KEY>`).
 
 ### Option C: Local Stdio MCP (`@vouch/mcp-server`)
 For local desktop/IDE agents (Cursor, Claude Desktop, OpenClaw), run `packages/mcp-server` over stdio with `VOUCH_VALIDATOR_URL`, `VOUCH_AGENT_HANDLE`, `VOUCH_AGENT_NAME`, and `VOUCH_AGENT_ENDPOINT`.

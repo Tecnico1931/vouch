@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "vouch-personal-bridge",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  // Non-secret bridge configuration (edit in Cloudflare Dashboard -> Settings -> Variables & Secrets).
+  // Your public *.workers.dev URL is auto-detected on the first request.
+  "vars": {
+    "VOUCH_AGENT_HANDLE": "@my-agent",
+    "VOUCH_AGENT_NAME": "Personal Vouch Agent",
+    "VOUCH_VALIDATOR_URL": "https://vouch-protocol-three.vercel.app"
+  }
+  // Recommended Secrets (add in Cloudflare Dashboard -> Settings -> Variables & Secrets):
+  //   - BRIDGE_API_KEY       (required in production: Bearer token for your AI agent's /mcp connector)
+  //   - DATABASE_URL         (recommended: free Neon Postgres URL so your Ed25519 key, inbox, events & policies persist across deploys)
+  //   - TELEGRAM_BOT_TOKEN   (optional: 1-tap Telegram approval alerts)
+  //   - TELEGRAM_CHAT_ID     (optional: your Telegram chat ID)
+}

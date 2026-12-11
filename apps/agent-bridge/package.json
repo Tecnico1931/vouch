@@ -4,7 +4,7 @@
   "type": "module",
   "main": "./dist/index.js",
   "scripts": {
-    "build": "pnpm --filter @vouch/sdk... build && tsc -p tsconfig.json && esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/index.js --external:node:sqlite && node -e \"import('node:fs').then(fs=>fs.writeFileSync('dist/package.json', JSON.stringify({type:'module'})))\"",
+    "build": "pnpm --filter @vouch/sdk... build && tsc -p tsconfig.json && esbuild src/index.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/index.js --external:node:sqlite && esbuild src/worker.ts --bundle --platform=node --format=esm --target=es2022 --minify --outfile=../../templates/cloudflare-bridge/src/worker.js --external:node:sqlite && node -e \"import('node:fs').then(fs=>fs.writeFileSync('dist/package.json', JSON.stringify({type:'module'})))\"",
     "deploy:cf": "wrangler deploy",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "dev": "tsx watch src/server.ts",

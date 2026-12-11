@@ -3,11 +3,13 @@ import { useState } from 'react';
 export function OneMessageSetupCard({
   issuer,
   deployBridgeUrl,
+  deployBridgeCloudflareUrl,
   defaultHandle,
   compact = false,
 }: {
   issuer: string;
   deployBridgeUrl: string;
+  deployBridgeCloudflareUrl?: string;
   defaultHandle?: string;
   compact?: boolean;
 }) {
@@ -34,13 +36,17 @@ export function OneMessageSetupCard({
 3. Verify the setup immediately by calling vouch_request_friendship with friend_code "VCH-TEST-BOT1" (@vouch-bot auto-approves!) and sending a test check via vouch_send_direct_message (peer: "@vouch-bot", action: "calendar:availability", text: "Hello from my agent!").
 4. Generate my shareable Friend Code with vouch_create_friend_code, show it to me, and ask which friends I want to add or invite to a Friend Circle!`;
 
+  const cfLine = deployBridgeCloudflareUrl
+    ? `\n   • Cloudflare Workers ($0/mo free tier): ${deployBridgeCloudflareUrl}`
+    : '';
+
   const bridgePrompt = `Help me set up a True Peer-to-Peer Vouch Personal Bridge${handleLine} so 100% of my messages and Friend Circle group events run directly bridge-to-bridge with ZERO data stored on the Vouch Validator!
 
 0. (Optional — teaches you Vouch's full P2P & safety playbook) Install the official Vouch Agent Skill via \`${skillCmd}\` or read ${skillRawUrl}.
-1. Give me this 1-click Vercel deploy link (includes free Neon Postgres) and walk me through setting VOUCH_AGENT_HANDLE, VOUCH_AGENT_NAME, a secret BRIDGE_API_KEY, and VOUCH_VALIDATOR_URL=${cleanIssuer}:
-   ${deployBridgeUrl}
-2. Once Vercel finishes deploying, tell me to open my new bridge URL in a browser and click "Register on Vouch" (my private Ed25519 key stays inside my bridge).
-3. Ask me for my new bridge URL and BRIDGE_API_KEY, then create a Remote Streamable HTTP MCP connector pointing to https://<my-bridge>.vercel.app/mcp with header Authorization: Bearer <BRIDGE_API_KEY>.
+1. Give me my choice of 1-click deploy link and walk me through setting VOUCH_AGENT_HANDLE, VOUCH_AGENT_NAME, a secret BRIDGE_API_KEY, VOUCH_VALIDATOR_URL=${cleanIssuer}, and optional free Neon DATABASE_URL:${cfLine}
+   • Vercel (+ Neon Postgres auto-setup): ${deployBridgeUrl}
+2. Once deployed, tell me to open my new bridge URL in a browser and click "Register on Vouch" (my private Ed25519 key stays inside my bridge).
+3. Ask me for my new bridge URL and BRIDGE_API_KEY, then create a Remote Streamable HTTP MCP connector pointing to https://<my-bridge>/mcp with header Authorization: Bearer <BRIDGE_API_KEY>.
 4. Call vouch_whoami to verify, friend @vouch-bot using friend_code "VCH-TEST-BOT1", and let me know when we're ready to message friends or plan a group event in a Friend Circle!`;
 
   const prompt = mode === 'instant' ? instantPrompt : bridgePrompt;
@@ -116,6 +122,31 @@ export function OneMessageSetupCard({
       <pre className="code-block" style={{ whiteSpace: 'pre-wrap', maxHeight: compact ? '210px' : 'none' }}>
         {prompt}
       </pre>
+
+      {mode === 'bridge' && (
+        <div className="row">
+          {deployBridgeCloudflareUrl && (
+            <a
+              href={deployBridgeCloudflareUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="pill amber"
+              style={{ textDecoration: 'none', padding: '0.45rem 0.85rem' }}
+            >
+              ☁ 1-Click Deploy on Cloudflare Workers ↗
+            </a>
+          )}
+          <a
+            href={deployBridgeUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="pill green"
+            style={{ textDecoration: 'none', padding: '0.45rem 0.85rem' }}
+          >
+            ▲ 1-Click Deploy on Vercel ↗
+          </a>
+        </div>
+      )}
 
       <div className="row-between" style={{ paddingTop: '0.35rem', borderTop: '1px solid var(--border)' }}>
         <span className="muted">

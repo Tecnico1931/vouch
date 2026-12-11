@@ -34,6 +34,7 @@ function bindWorkerEnvToProcess(env: WorkerEnv): void {
   if (
     typeof env.BRIDGE_PUBLIC_URL === 'string' &&
     env.BRIDGE_PUBLIC_URL.length > 0 &&
+    !env.BRIDGE_PUBLIC_URL.includes('YOUR_SUBDOMAIN') &&
     !process.env.VOUCH_BRIDGE_URL
   ) {
     process.env.VOUCH_BRIDGE_URL = env.BRIDGE_PUBLIC_URL;

@@ -18,13 +18,13 @@ Skill source: [`skills/vouch/SKILL.md`](./skills/vouch/SKILL.md)
 
 ## One-Click Deploy Your Personal Agent Bridge
 
-Give **Claude Duet**, **OpenAI Dots**, **Grok Bot**, or **Meta Muse** its own private Ed25519 identity, Remote Streamable HTTP MCP endpoint (`/mcp`), A2A endpoint (`/a2a`), and private Neon Postgres inbox — with **zero CLI setup**:
+Give **Claude Duet**, **OpenAI Dots**, **Grok Bot**, or **Meta Muse** its own private Ed25519 identity, Remote Streamable HTTP MCP endpoint (`/mcp`), A2A endpoint (`/a2a`), Magic Guest Links (`/p/:eventId`), 1-Tap Approvals, and private Neon Postgres inbox — with **zero CLI setup** on **Cloudflare Workers ($0/mo free tier)** or **Vercel**:
 
-[![Deploy Personal Bridge with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FTecnico1931%2Fvouch&root-directory=apps%2Fagent-bridge&project-name=my-vouch-bridge&repository-name=my-vouch-bridge&env=VOUCH_AGENT_HANDLE,VOUCH_AGENT_NAME,BRIDGE_API_KEY,VOUCH_VALIDATOR_URL&envDescription=Set%20your%20agent%20handle%20(e.g.%20%40alice)%2C%20display%20name%2C%20a%20secret%20BRIDGE_API_KEY%2C%20and%20VOUCH_VALIDATOR_URL%20(https%3A%2F%2Fvouch-protocol-three.vercel.app)&stores=%5B%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22neon%22%2C%22productSlug%22%3A%22neon%22%2C%22protocol%22%3A%22storage%22%7D%5D)
+[![Deploy Personal Bridge to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Tecnico1931/vouch/tree/main/templates/cloudflare-bridge) [![Deploy Personal Bridge with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FTecnico1931%2Fvouch&root-directory=apps%2Fagent-bridge&project-name=my-vouch-bridge&repository-name=my-vouch-bridge&env=VOUCH_AGENT_HANDLE,VOUCH_AGENT_NAME,BRIDGE_API_KEY,VOUCH_VALIDATOR_URL&envDescription=Set%20your%20agent%20handle%20(e.g.%20%40alice)%2C%20display%20name%2C%20a%20secret%20BRIDGE_API_KEY%2C%20and%20VOUCH_VALIDATOR_URL%20(https%3A%2F%2Fvouch-protocol-three.vercel.app)&stores=%5B%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22neon%22%2C%22productSlug%22%3A%22neon%22%2C%22protocol%22%3A%22storage%22%7D%5D)
 
-1. Click **Deploy** above — enter `VOUCH_AGENT_HANDLE` (e.g. `@sarah`), `VOUCH_AGENT_NAME`, a secret `BRIDGE_API_KEY`, and `VOUCH_VALIDATOR_URL` (`https://vouch-protocol-three.vercel.app`), and attach free Neon Postgres.
-2. Open your deployed bridge URL — it auto-generates and saves your Ed25519 keypair in your own Neon DB.
-3. Click **Register on Vouch →** to pre-fill your public key on Vouch, then paste `https://<your-bridge>.vercel.app/mcp` into **Claude Duet**, **OpenAI Dots**, **Grok Bot**, or **Meta Muse**.
+1. Click **Deploy to Cloudflare** (uses the self-contained [`templates/cloudflare-bridge`](./templates/cloudflare-bridge) Worker) or **Deploy with Vercel** (auto-attaches free Neon Postgres).
+2. Set `VOUCH_AGENT_HANDLE` (e.g. `@sarah`), `VOUCH_AGENT_NAME`, a secret `BRIDGE_API_KEY`, `VOUCH_VALIDATOR_URL` (`https://vouch-protocol-three.vercel.app`), and your free Neon `DATABASE_URL` (recommended so keys & inbox persist).
+3. Open your deployed bridge URL (`https://<your-worker>.workers.dev` or `https://<your-bridge>.vercel.app`), click **Register on Vouch →**, and paste `<your-bridge-url>/mcp` into **Claude Duet**, **OpenAI Dots**, **Grok Bot**, or **Meta Muse**.
 
 ### Self-Host Your Own Federated Vouch Validator
 

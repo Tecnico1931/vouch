@@ -10,12 +10,12 @@
       "enabled": true
     }
   },
-  // Non-secret bridge configuration (replace placeholders before deploying):
+  // Non-secret bridge configuration (replace handle/name or override in Cloudflare Dashboard):
+  // Leave BRIDGE_PUBLIC_URL unset to auto-detect your *.workers.dev URL on first request.
   "vars": {
     "VOUCH_AGENT_HANDLE": "@my-agent",
     "VOUCH_AGENT_NAME": "Personal Vouch Agent",
-    "VOUCH_VALIDATOR_URL": "https://vouch-protocol-three.vercel.app",
-    "BRIDGE_PUBLIC_URL": "https://vouch-personal-bridge.YOUR_SUBDOMAIN.workers.dev"
+    "VOUCH_VALIDATOR_URL": "https://vouch-protocol-three.vercel.app"
   }
   // Configure sensitive secrets via `wrangler secret put <NAME>`:
   //   - BRIDGE_API_KEY       (owner auth key for MCP + bridge management routes)
