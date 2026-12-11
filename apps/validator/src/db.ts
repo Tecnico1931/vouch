@@ -29,8 +29,21 @@ export interface AgentRow {
   endpoint_record_jwt: string | null;
   endpoint_seq: number;
   transports_json: string;
+  verified_domain?: string | null;
   created_at: number;
   updated_at: number;
+}
+
+export interface OwnerPasskeyRow {
+  credential_id: string;
+  owner_id: string;
+  public_key_spki_b64: string;
+  algorithm: number;
+  counter: number;
+  label: string;
+  transports_json: string;
+  created_at: number;
+  last_used_at: number | null;
 }
 
 export interface FederatedValidatorRow {

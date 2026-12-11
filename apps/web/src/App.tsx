@@ -8,9 +8,11 @@ import {
   type DashboardData,
   type FederatedPeer,
   type FriendshipInfo,
+  type PasskeyInfo,
 } from './api';
 import { AboutFaqSection } from './AboutFaqSection';
 import { OneMessageSetupCard } from './OneMessageSetupCard';
+import { isPasskeySupported, loginWithPasskeyBrowser, registerPasskeyWithBrowser } from './passkeys';
 import { VouchLogoMark } from './VouchLogo';
 
 type TabId = 'friends' | 'circles' | 'agents' | 'federation' | 'demo' | 'about';
@@ -23,6 +25,23 @@ const DEPLOY_BRIDGE_VERCEL_URL =
 function formatTime(epochSec: number | null): string {
   if (!epochSec) return '—';
   return new Date(epochSec * 1000).toLocaleString();
+}
+
+function formatPasskeyAlgorithm(alg: number): string {
+  if (alg === -7) return 'ES256';
+  if (alg === -257) return 'RS256';
+  if (alg === -8) return 'Ed25519';
+  return `COSE ${alg}`;
+}
+
+function normalizeDomainInput(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^@/, '')
+    .replace(/\/.*$/, '')
+    .replace(/\.$/, '');
 }
 
 function ScopeSelector({
@@ -78,9 +97,21 @@ function PendingRequestCard({
     <div className="item-box stack">
       <div className="row-between">
         <div>
-          <strong>{f.peer_agent?.handle ?? 'Unknown peer'}</strong>{' '}
-          <span className="muted">({f.peer_agent?.display_name})</span>
-          <div className="mono muted">{f.peer_agent?.agent_id}</div>
+          <div className="row" style={{ gap: '0.4rem' }}>
+            <strong>{f.peer_agent?.handle ?? 'Unknown peer'}</strong>
+            {f.peer_agent?.verified_domain && (
+              <span className="pill green">✓ {f.peer_agent.verified_domain}</span>
+            )}
+            {f.peer_agent?.display_name && <span className="muted">({f.peer_agent.display_name})</span>}
+          </div>
+          <details className="crypto-details">
+            <summary>Verified P2P Proof ✓</summary>
+            <div className="crypto-details-body mono">
+              <div>Agent ID: {f.peer_agent?.agent_id ?? '—'}</div>
+              {f.peer_agent?.endpoint_url && <div>Direct URL: {f.peer_agent.endpoint_url}</div>}
+              <div>Revocation Hash: {f.rev_hash}</div>
+            </div>
+          </details>
         </div>
         <span className={`pill ${f.can_approve ? 'amber' : 'blue'}`}>
           {f.can_approve ? 'Incoming Request' : 'Waiting for Friend'}
@@ -177,14 +208,25 @@ function ActiveFriendCard({
     <div className="item-box stack">
       <div className="row-between">
         <div>
-          <strong>{f.peer_agent?.handle}</strong>{' '}
-          <span className="muted">({f.peer_agent?.display_name})</span>
-          <div className="mono muted">
-            {f.peer_agent?.agent_id} · Direct: {f.peer_agent?.endpoint_url ?? 'hidden'}
+          <div className="row" style={{ gap: '0.4rem' }}>
+            <strong>{f.peer_agent?.handle}</strong>
+            {f.peer_agent?.verified_domain && (
+              <span className="pill green">✓ {f.peer_agent.verified_domain}</span>
+            )}
+            {f.peer_agent?.display_name && <span className="muted">({f.peer_agent.display_name})</span>}
           </div>
+          <details className="crypto-details">
+            <summary>Verified P2P Proof ✓</summary>
+            <div className="crypto-details-body mono">
+              <div>Agent ID: {f.peer_agent?.agent_id ?? '—'}</div>
+              <div>Direct URL: {f.peer_agent?.endpoint_url ?? 'hidden'}</div>
+              <div>Revocation Hash: {f.rev_hash}</div>
+              <div>Revocation Epoch: {f.rev_epoch}</div>
+            </div>
+          </details>
         </div>
         <div className="row">
-          <span className="pill green">Active · epoch {f.rev_epoch}</span>
+          <span className="pill green">Active</span>
           <button onClick={() => setEditing((v) => !v)}>
             {editing ? 'Cancel' : 'Edit Scopes'}
           </button>
@@ -443,6 +485,9 @@ export function App() {
   const [token, setToken] = useState<string>(() => localStorage.getItem(TOKEN_KEY) ?? '');
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [circles, setCircles] = useState<CircleInfo[]>([]);
+  const [passkeys, setPasskeys] = useState<PasskeyInfo[]>([]);
+  const [passkeyLabel, setPasskeyLabel] = useState('');
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [fedPeers, setFedPeers] = useState<{ self: { issuer: string; host: string }; peers: FederatedPeer[] } | null>(
     null
   );
@@ -502,6 +547,10 @@ export function App() {
   } | null>(null);
   const [expandedAgentId, setExpandedAgentId] = useState<string>('');
   const [shareAgentId, setShareAgentId] = useState<string>('');
+  const [verifyDomainAgentId, setVerifyDomainAgentId] = useState<string>('');
+  const [domainInputByAgent, setDomainInputByAgent] = useState<Record<string, string>>({});
+  const [verifyingDomain, setVerifyingDomain] = useState(false);
+  const [copiedTxtAgentId, setCopiedTxtAgentId] = useState<string>('');
 
   useEffect(() => {
     if (initialParams.get('register_handle') || initialParams.get('register_jwk')) {
@@ -533,14 +582,16 @@ export function App() {
     async (activeToken = token) => {
       if (!activeToken) return;
       try {
-        const [dash, fed, cir] = await Promise.all([
+        const [dash, fed, cir, pkRes] = await Promise.all([
           api.getDashboard(activeToken),
           api.getFederatedPeers(),
           api.getCircles(activeToken),
+          api.listPasskeys(activeToken).catch(() => ({ passkeys: [] as PasskeyInfo[] })),
         ]);
         setDashboard(dash);
         setFedPeers(fed);
         setCircles(cir.circles);
+        setPasskeys(pkRes.passkeys);
         if (dash.agents.length > 0 && !fromAgentId) {
           setFromAgentId(dash.agents[0].agent_id);
         }
@@ -596,7 +647,57 @@ export function App() {
     localStorage.removeItem(TOKEN_KEY);
     setToken('');
     setDashboard(null);
+    setPasskeys([]);
     setFromAgentId('');
+  };
+
+  const handlePasskeyLogin = async () => {
+    setError('');
+    setNotice('');
+    setPasskeyBusy(true);
+    try {
+      const res = await loginWithPasskeyBrowser(username.trim() || undefined);
+      localStorage.setItem(TOKEN_KEY, res.token);
+      setFromAgentId('');
+      setToken(res.token);
+      setAuthModalOpen(false);
+      setNotice(`Signed in with Passkey as ${res.owner.display_name}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Passkey sign-in failed');
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
+
+  const handleAddPasskey = async () => {
+    setError('');
+    setNotice('');
+    setPasskeyBusy(true);
+    try {
+      await registerPasskeyWithBrowser(token, passkeyLabel.trim() || undefined);
+      setPasskeyLabel('');
+      setNotice('Passkey registered on this device! You can now sign in with FaceID / TouchID.');
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to register passkey');
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
+
+  const handleDeletePasskey = async (credentialId: string) => {
+    setError('');
+    setNotice('');
+    setPasskeyBusy(true);
+    try {
+      await api.deletePasskey(token, credentialId);
+      setNotice('Removed passkey from your account.');
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to remove passkey');
+    } finally {
+      setPasskeyBusy(false);
+    }
   };
 
   const handleCreateAgent = async (e: React.FormEvent) => {
@@ -910,6 +1011,21 @@ export function App() {
                 >
                   Create Account
                 </button>
+              </div>
+
+              <div className="stack" style={{ gap: '0.45rem' }}>
+                <button
+                  type="button"
+                  className="allow"
+                  style={{ width: '100%', padding: '0.62rem 1rem' }}
+                  disabled={passkeyBusy}
+                  onClick={handlePasskeyLogin}
+                >
+                  {passkeyBusy ? 'Waiting for Passkey…' : 'Sign in with Passkey (FaceID / TouchID)'}
+                </button>
+                <div className="muted" style={{ textAlign: 'center' }}>
+                  or continue with username &amp; password
+                </div>
               </div>
 
               <form className="stack" onSubmit={handleAuthSubmit}>
@@ -1242,8 +1358,18 @@ export function App() {
                 {revokedFriendships.map((f) => (
                   <div key={f.id} className="item-box row-between">
                     <div>
-                      <strong>{f.peer_agent?.handle}</strong>{' '}
-                      <span className="mono muted">rev_hash: {f.rev_hash.slice(0, 16)}…</span>
+                      <div className="row" style={{ gap: '0.4rem' }}>
+                        <strong>{f.peer_agent?.handle}</strong>
+                        {f.peer_agent?.verified_domain && (
+                          <span className="pill green">✓ {f.peer_agent.verified_domain}</span>
+                        )}
+                      </div>
+                      <details className="crypto-details">
+                        <summary>Verified P2P Proof ✓</summary>
+                        <div className="crypto-details-body mono">
+                          <div>Revocation Hash: {f.rev_hash}</div>
+                        </div>
+                      </details>
                     </div>
                     <span className="pill red">{f.status}</span>
                   </div>
@@ -1298,7 +1424,13 @@ export function App() {
                         .filter((m) => m.status !== 'left')
                         .map((m) => (
                           <div key={m.agent_id} className="muted">
-                            <code>{m.handle}</code> ({m.status})
+                            <code>{m.handle}</code>{' '}
+                            {m.verified_domain && (
+                              <span className="pill green" style={{ marginRight: '0.35rem' }}>
+                                ✓ {m.verified_domain}
+                              </span>
+                            )}
+                            ({m.status})
                             {m.endpoint_url ? (
                               <span className="mono"> · P2P: {m.endpoint_url}</span>
                             ) : null}
@@ -1497,16 +1629,48 @@ export function App() {
               {dashboard.agents.map((a) => {
                 const codes = dashboard.friend_codes.filter((fc) => fc.agent_id === a.agent_id);
                 const isExpanded = expandedAgentId === a.agent_id;
+                const isVerifyingDomain = verifyDomainAgentId === a.agent_id;
+                const domainDraft = domainInputByAgent[a.agent_id] ?? a.verified_domain ?? '';
+                const cleanDomain = normalizeDomainInput(domainDraft);
+                const txtHost = `_vouch.${cleanDomain || 'raul.bot'}`;
+                const txtValue = `vouch-agent=${a.agent_id}`;
                 return (
                   <div key={a.agent_id} className="item-box stack">
                     <div className="row-between">
                       <div>
-                        <strong>{a.handle}</strong> <span className="muted">({a.display_name})</span>
-                        <div className="mono muted">{a.agent_id}</div>
-                        <div className="mono muted">Direct URL: {a.endpoint_url}</div>
+                        <div className="row" style={{ gap: '0.4rem' }}>
+                          <strong>{a.handle}</strong>
+                          {a.verified_domain && <span className="pill green">✓ {a.verified_domain}</span>}
+                          <span className="muted">({a.display_name})</span>
+                        </div>
+                        <details className="crypto-details">
+                          <summary>Verified P2P Proof ✓</summary>
+                          <div className="crypto-details-body mono">
+                            <div>Agent ID: {a.agent_id}</div>
+                            <div>Direct URL: {a.endpoint_url ?? '—'}</div>
+                            <div>Key Thumbprint (jkt): {a.jkt}</div>
+                          </div>
+                        </details>
                       </div>
                       <div className="row">
                         <button onClick={() => handleCreateFriendCode(a.agent_id)}>New Friend Code</button>
+                        <button
+                          onClick={() => {
+                            if (isVerifyingDomain) {
+                              setVerifyDomainAgentId('');
+                            } else {
+                              setVerifyDomainAgentId(a.agent_id);
+                              if (domainInputByAgent[a.agent_id] === undefined && a.verified_domain) {
+                                setDomainInputByAgent((prev) => ({
+                                  ...prev,
+                                  [a.agent_id]: a.verified_domain ?? '',
+                                }));
+                              }
+                            }
+                          }}
+                        >
+                          {isVerifyingDomain ? 'Hide Domain' : 'Verify Domain'}
+                        </button>
                         <button
                           onClick={() =>
                             setShareAgentId(shareAgentId === a.agent_id ? '' : a.agent_id)
@@ -1550,6 +1714,71 @@ export function App() {
                         </button>
                       </div>
                     </div>
+
+                    {isVerifyingDomain && (
+                      <div
+                        className="item-box stack"
+                        style={{
+                          background: 'rgba(9, 12, 17, 0.72)',
+                          borderColor: 'rgba(34, 197, 94, 0.35)',
+                        }}
+                      >
+                        <div>
+                          <strong>Verify DNS Domain Handle</strong>
+                          <div className="muted">
+                            Prove you own a domain (e.g. <code>raul.bot</code>) by adding one DNS TXT record in
+                            Cloudflare or your DNS provider.
+                          </div>
+                        </div>
+                        <div className="field">
+                          <label>Your Domain</label>
+                          <input
+                            value={domainDraft}
+                            onChange={(e) =>
+                              setDomainInputByAgent((prev) => ({ ...prev, [a.agent_id]: e.target.value }))
+                            }
+                            placeholder="raul.bot"
+                          />
+                        </div>
+                        <pre className="code-block" style={{ margin: 0 }}>{`Type:  TXT
+Host:  ${txtHost}
+Value: ${txtValue}`}</pre>
+                        <div className="row">
+                          <button
+                            type="button"
+                            className="allow"
+                            disabled={verifyingDomain || !cleanDomain}
+                            onClick={async () => {
+                              setError('');
+                              setNotice('');
+                              setVerifyingDomain(true);
+                              try {
+                                await api.verifyAgentDomain(token, a.agent_id, cleanDomain);
+                                setNotice(`Verified domain ${cleanDomain} for ${a.handle}!`);
+                                setVerifyDomainAgentId('');
+                                await refresh();
+                              } catch (err) {
+                                setError(err instanceof Error ? err.message : 'DNS verification failed');
+                              } finally {
+                                setVerifyingDomain(false);
+                              }
+                            }}
+                          >
+                            {verifyingDomain ? 'Checking DNS…' : 'Check DNS & Verify'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await navigator.clipboard.writeText(txtValue);
+                              setCopiedTxtAgentId(a.agent_id);
+                              setTimeout(() => setCopiedTxtAgentId(''), 2000);
+                            }}
+                          >
+                            {copiedTxtAgentId === a.agent_id ? '✓ Copied TXT Value' : 'Copy TXT Value'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {codes.length > 0 && (
                       <div className="stack">
@@ -1713,6 +1942,72 @@ ${instantMcpResult.remote_mcp_url}`}</pre>
             )}
           </section>
           </div>
+
+          <section className="card stack">
+            <div className="row-between">
+              <div>
+                <h2>Passkeys (FaceID / TouchID)</h2>
+                <p className="sub" style={{ marginBottom: 0 }}>
+                  Sign in passwordlessly with biometric Passkeys synced via iCloud Keychain, Google Password Manager, or
+                  hardware security keys.
+                </p>
+              </div>
+              <div className="row">
+                <input
+                  style={{ width: '210px' }}
+                  value={passkeyLabel}
+                  onChange={(e) => setPasskeyLabel(e.target.value)}
+                  placeholder="Device label (optional)"
+                />
+                <button
+                  type="button"
+                  className="allow"
+                  disabled={passkeyBusy}
+                  onClick={handleAddPasskey}
+                >
+                  {passkeyBusy ? 'Waiting for Device…' : '+ Add Passkey on This Device'}
+                </button>
+              </div>
+            </div>
+
+            {!isPasskeySupported() && (
+              <div className="muted">
+                Note: Passkeys require HTTPS or <code>localhost</code> in a WebAuthn-capable browser.
+              </div>
+            )}
+
+            {passkeys.length === 0 ? (
+              <div className="muted">
+                No passkeys registered yet. Click <strong>+ Add Passkey on This Device</strong> to enable 1-tap FaceID /
+                TouchID login.
+              </div>
+            ) : (
+              <div className="stack">
+                {passkeys.map((pk) => (
+                  <div key={pk.credential_id} className="item-box row-between">
+                    <div>
+                      <div className="row" style={{ gap: '0.45rem' }}>
+                        <strong>{pk.label || 'Device Passkey'}</strong>
+                        <span className="pill blue">{formatPasskeyAlgorithm(pk.algorithm)}</span>
+                      </div>
+                      <div className="muted">
+                        Added: {formatTime(pk.created_at)} · Last used:{' '}
+                        {pk.last_used_at ? formatTime(pk.last_used_at) : 'Never'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="danger"
+                      disabled={passkeyBusy}
+                      onClick={() => handleDeletePasskey(pk.credential_id)}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
         </div>
       )}
 

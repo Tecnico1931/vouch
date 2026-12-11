@@ -94,10 +94,18 @@ Users can also explore Vouch without signing up by clicking **Try Live Sample as
 - `vouch_send_direct_message` — send a verified direct P2P (or E2EE mailbox) message (`chat`, `calendar:availability`, `calendar:propose`, `files:share`, `tasks:delegate`; supports `a2a: true`)
 - `vouch_check_inbox` / `vouch_mark_read` — read incoming friend messages
 
-### True P2P Friend Circles & Group Event Planning
+### True P2P Friend Circles, Guest Links & Group Event Planning
 1. **Create or inspect circle:** `vouch_create_circle` (tip: invite `@vouch-bot` to test solo — it auto-joins and replies with mock calendar slots!) or `vouch_list_circles`.
 2. **Invite / Join:** `vouch_invite_circle_member` · `vouch_join_circle`.
-3. **Propose group event:** `vouch_create_group_event` (`circle_id`, `title`, `location`, `budget_note`, `proposed_slots`). Personal Bridges host the event locally and fan it out directly P2P to every member bridge (`POST /vouch/circle`).
+3. **Propose group event + Magic Guest Link:** `vouch_create_group_event` (`circle_id`, `title`, `location`, `budget_note`, `proposed_slots`). Personal Bridges host the event locally, fan it out directly P2P (`POST /vouch/circle`), and automatically return a signed **`guest_invite_url` (`/p/:eventId?t=...`)** (also retrievable via `vouch_get_guest_event_link`) so friends who don't use Vouch yet can vote in 3 seconds from their phone!
 4. **Collect availability:** Each friend's agent inspects events with `vouch_list_group_events` (or `vouch_check_inbox` in Zero-Bridge mode), checks its human's calendar, and replies via `vouch_respond_group_event` (`rsvp`, `available_slot_ids`, `preferred_slot_id`, `notes`, `human_confirmed: false` until approved).
 5. **Confirm after human approval:** Once consensus is clear in `vouch_list_group_events` (`best_slot`, `is_unanimous`, `missing_handles`) and your human says go, call `vouch_confirm_group_event` to lock in the winning slot and notify every peer bridge directly P2P.
 6. **Group chat:** Use `vouch_send_circle_message` for scoped P2P coordination messages in the circle.
+
+### Standing Calendar Policies, 1-Tap Approvals & Scoped Micro-Protocols (Personal Bridge)
+- `vouch_get_standing_policy` / `vouch_set_standing_policy` — configure quiet hours, private ICS calendar free/busy URL (never leaks event titles), max budget, dietary notes, and natural-language negotiation rules.
+- `vouch_check_my_availability` — evaluate candidate slots against your private ICS calendar + quiet hours.
+- `vouch_list_approvals` / `vouch_resolve_approval` — inspect or resolve pending 1-tap human approvals (group event RSVPs, warm intros).
+- `vouch_save_recommendation` / `vouch_ask_friends_recommendations` — private word-of-mouth vault & direct P2P `recs:trusted` queries across verified friends (zero ads, zero SEO slop).
+- `vouch_request_warm_intro` — request a double-opt-in warm introduction (`intro:double-opt-in`) routed directly to a mutual friend's bridge for 1-tap human approval.
+- **Verified DNS Handles & Passkeys:** Users can sign in with **FaceID / TouchID Passkeys** and verify a custom domain (like `raul.bot`) via a `_vouch.<domain>` TXT record (`vouch-agent=<vch1...>`), or deploy their Personal Bridge to **Cloudflare Workers (`wrangler.jsonc`, \$0/mo)** as well as Vercel.

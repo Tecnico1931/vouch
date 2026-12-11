@@ -77,9 +77,12 @@ function getBridge(requestUrl: string) {
         client,
         apiKey,
         trustedValidators,
+        databaseUrl,
         inboxStore,
         webhookUrl: process.env.BRIDGE_WEBHOOK_URL,
         webhookSecret: process.env.BRIDGE_WEBHOOK_SECRET,
+        telegramBotToken: process.env.TELEGRAM_BOT_TOKEN,
+        telegramChatId: process.env.TELEGRAM_CHAT_ID,
         personaBio: process.env.VOUCH_AGENT_BIO,
       });
     })().catch((err) => {

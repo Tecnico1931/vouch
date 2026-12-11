@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "vouch-personal-bridge",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  // Non-secret bridge configuration (replace placeholders before deploying):
+  "vars": {
+    "VOUCH_AGENT_HANDLE": "@my-agent",
+    "VOUCH_AGENT_NAME": "Personal Vouch Agent",
+    "VOUCH_VALIDATOR_URL": "https://vouch-protocol-three.vercel.app",
+    "BRIDGE_PUBLIC_URL": "https://vouch-personal-bridge.YOUR_SUBDOMAIN.workers.dev"
+  }
+  // Configure sensitive secrets via `wrangler secret put <NAME>`:
+  //   - BRIDGE_API_KEY       (owner auth key for MCP + bridge management routes)
+  //   - DATABASE_URL         (Neon Postgres connection string for persistent storage)
+  //   - TELEGRAM_BOT_TOKEN   (optional: Telegram bot token for 1-tap human approvals)
+  //   - TELEGRAM_CHAT_ID     (optional: Telegram chat ID receiving approval prompts)
+}

@@ -19,6 +19,7 @@ import type {
   HostedMcpAgentRow,
   OAuthClientRow,
   OAuthCodeRow,
+  OwnerPasskeyRow,
   OwnerRow,
   ValidatorSigningKey,
 } from './db.js';
@@ -32,10 +33,18 @@ export interface ValidatorStore {
   consumeNonce(nonce: string, ttlSeconds: number, nowSeconds: number): Promise<boolean>;
 
   // Owners
+  getOwnerById(id: string): Promise<OwnerRow | undefined>;
   getOwnerByTokenHash(tokenHash: string): Promise<OwnerRow | undefined>;
   getOwnerByUsername(username: string): Promise<OwnerRow | undefined>;
   createOwner(row: OwnerRow): Promise<void>;
   updateOwnerTokenHash(ownerId: string, tokenHash: string): Promise<void>;
+
+  // Owner WebAuthn Passkeys
+  insertOwnerPasskey(row: OwnerPasskeyRow): Promise<void>;
+  listOwnerPasskeys(ownerId: string): Promise<OwnerPasskeyRow[]>;
+  getOwnerPasskeyByCredentialId(credentialId: string): Promise<OwnerPasskeyRow | undefined>;
+  updateOwnerPasskeyCounter(credentialId: string, counter: number, lastUsedAt: number): Promise<void>;
+  deleteOwnerPasskey(credentialId: string, ownerId: string): Promise<boolean>;
 
   // Agents
   getAgentById(id: string): Promise<AgentRow | undefined>;
@@ -51,6 +60,7 @@ export interface ValidatorStore {
     transports_json: string;
     updated_at: number;
   }): Promise<void>;
+  updateAgentVerifiedDomain(agentId: string, domain: string | null, updatedAt: number): Promise<void>;
   deleteAgent(id: string): Promise<void>;
 
   // Friend Codes
@@ -172,9 +182,24 @@ export class SqliteValidatorStore implements ValidatorStore {
         endpoint_record_jwt TEXT,
         endpoint_seq INTEGER NOT NULL DEFAULT 1,
         transports_json TEXT NOT NULL,
+        verified_domain TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS owner_passkeys (
+        credential_id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL REFERENCES owners(id) ON DELETE CASCADE,
+        public_key_spki_b64 TEXT NOT NULL,
+        algorithm INTEGER NOT NULL,
+        counter INTEGER NOT NULL DEFAULT 0,
+        label TEXT NOT NULL,
+        transports_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_owner_passkeys_owner ON owner_passkeys(owner_id);
 
       CREATE TABLE IF NOT EXISTS friend_codes (
         code TEXT PRIMARY KEY,
@@ -294,6 +319,11 @@ export class SqliteValidatorStore implements ValidatorStore {
       DROP TABLE IF EXISTS circle_events;
       DROP TABLE IF EXISTS circle_messages;
     `);
+    try {
+      this.db.exec('ALTER TABLE agents ADD COLUMN verified_domain TEXT;');
+    } catch {
+      // Column already exists on upgraded databases
+    }
   }
 
   close(): void {
@@ -343,6 +373,12 @@ export class SqliteValidatorStore implements ValidatorStore {
     return Number(res.changes) > 0;
   }
 
+  async getOwnerById(id: string) {
+    return this.db
+      .prepare('SELECT * FROM owners WHERE id = ?')
+      .get(id) as unknown as OwnerRow | undefined;
+  }
+
   async getOwnerByTokenHash(tokenHash: string) {
     return this.db
       .prepare('SELECT * FROM owners WHERE token_hash = ?')
@@ -367,18 +403,67 @@ export class SqliteValidatorStore implements ValidatorStore {
     this.db.prepare('UPDATE owners SET token_hash = ? WHERE id = ?').run(tokenHash, ownerId);
   }
 
+  async insertOwnerPasskey(row: OwnerPasskeyRow) {
+    this.db
+      .prepare(
+        `INSERT INTO owner_passkeys (
+          credential_id, owner_id, public_key_spki_b64, algorithm, counter,
+          label, transports_json, created_at, last_used_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        row.credential_id,
+        row.owner_id,
+        row.public_key_spki_b64,
+        row.algorithm,
+        row.counter,
+        row.label,
+        row.transports_json,
+        row.created_at,
+        row.last_used_at
+      );
+  }
+
+  async listOwnerPasskeys(ownerId: string) {
+    return this.db
+      .prepare('SELECT * FROM owner_passkeys WHERE owner_id = ? ORDER BY created_at DESC')
+      .all(ownerId) as unknown as OwnerPasskeyRow[];
+  }
+
+  async getOwnerPasskeyByCredentialId(credentialId: string) {
+    return this.db
+      .prepare('SELECT * FROM owner_passkeys WHERE credential_id = ?')
+      .get(credentialId) as unknown as OwnerPasskeyRow | undefined;
+  }
+
+  async updateOwnerPasskeyCounter(credentialId: string, counter: number, lastUsedAt: number) {
+    this.db
+      .prepare('UPDATE owner_passkeys SET counter = ?, last_used_at = ? WHERE credential_id = ?')
+      .run(counter, lastUsedAt, credentialId);
+  }
+
+  async deleteOwnerPasskey(credentialId: string, ownerId: string) {
+    const res = this.db
+      .prepare('DELETE FROM owner_passkeys WHERE credential_id = ? AND owner_id = ?')
+      .run(credentialId, ownerId);
+    return Number(res.changes) > 0;
+  }
+
   async getAgentById(id: string) {
-    return this.db.prepare('SELECT * FROM agents WHERE id = ?').get(id) as unknown as AgentRow | undefined;
+    const row = this.db.prepare('SELECT * FROM agents WHERE id = ?').get(id) as unknown as AgentRow | undefined;
+    return row ? { ...row, verified_domain: row.verified_domain ?? null } : undefined;
   }
 
   async getAgentByHandle(handle: string) {
-    return this.db.prepare('SELECT * FROM agents WHERE handle = ?').get(handle) as unknown as AgentRow | undefined;
+    const row = this.db.prepare('SELECT * FROM agents WHERE handle = ?').get(handle) as unknown as AgentRow | undefined;
+    return row ? { ...row, verified_domain: row.verified_domain ?? null } : undefined;
   }
 
   async listAgentsByOwner(ownerId: string) {
-    return this.db
+    const rows = this.db
       .prepare('SELECT * FROM agents WHERE owner_id = ? ORDER BY created_at ASC')
       .all(ownerId) as unknown as AgentRow[];
+    return rows.map((row) => ({ ...row, verified_domain: row.verified_domain ?? null }));
   }
 
   async insertAgent(row: AgentRow) {
@@ -387,8 +472,8 @@ export class SqliteValidatorStore implements ValidatorStore {
         `INSERT INTO agents (
           id, owner_id, is_external, home_validator, handle, display_name, public_jwk, jkt,
           endpoint_url, agent_card_url, endpoint_record_jwt, endpoint_seq,
-          transports_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          transports_json, verified_domain, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         row.id,
@@ -404,6 +489,7 @@ export class SqliteValidatorStore implements ValidatorStore {
         row.endpoint_record_jwt,
         row.endpoint_seq,
         row.transports_json,
+        row.verified_domain ?? null,
         row.created_at,
         row.updated_at
       );
@@ -433,6 +519,12 @@ export class SqliteValidatorStore implements ValidatorStore {
         p.updated_at,
         p.id
       );
+  }
+
+  async updateAgentVerifiedDomain(agentId: string, domain: string | null, updatedAt: number) {
+    this.db
+      .prepare('UPDATE agents SET verified_domain = ?, updated_at = ? WHERE id = ?')
+      .run(domain, updatedAt, agentId);
   }
 
   async deleteAgent(id: string) {
@@ -834,8 +926,23 @@ function normalizeAgent(r: Record<string, unknown>): AgentRow {
     endpoint_record_jwt: r.endpoint_record_jwt === null ? null : String(r.endpoint_record_jwt),
     endpoint_seq: toNum(r.endpoint_seq),
     transports_json: String(r.transports_json),
+    verified_domain: r.verified_domain === null || r.verified_domain === undefined ? null : String(r.verified_domain),
     created_at: toNum(r.created_at),
     updated_at: toNum(r.updated_at),
+  };
+}
+
+function normalizePasskey(r: Record<string, unknown>): OwnerPasskeyRow {
+  return {
+    credential_id: String(r.credential_id),
+    owner_id: String(r.owner_id),
+    public_key_spki_b64: String(r.public_key_spki_b64),
+    algorithm: toNum(r.algorithm),
+    counter: toNum(r.counter),
+    label: String(r.label),
+    transports_json: String(r.transports_json),
+    created_at: toNum(r.created_at),
+    last_used_at: toOptNum(r.last_used_at),
   };
 }
 
@@ -939,10 +1046,26 @@ export class NeonValidatorStore implements ValidatorStore {
         endpoint_record_jwt TEXT,
         endpoint_seq INTEGER NOT NULL DEFAULT 1,
         transports_json TEXT NOT NULL,
+        verified_domain TEXT,
         created_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL
       )
     `;
+    await sql`ALTER TABLE agents ADD COLUMN IF NOT EXISTS verified_domain TEXT`;
+    await sql`
+      CREATE TABLE IF NOT EXISTS owner_passkeys (
+        credential_id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL REFERENCES owners(id) ON DELETE CASCADE,
+        public_key_spki_b64 TEXT NOT NULL,
+        algorithm INTEGER NOT NULL,
+        counter INTEGER NOT NULL DEFAULT 0,
+        label TEXT NOT NULL,
+        transports_json TEXT NOT NULL,
+        created_at BIGINT NOT NULL,
+        last_used_at BIGINT
+      )
+    `;
+    await sql`CREATE INDEX IF NOT EXISTS idx_owner_passkeys_owner ON owner_passkeys(owner_id)`;
     await sql`
       CREATE TABLE IF NOT EXISTS friend_codes (
         code TEXT PRIMARY KEY,
@@ -1128,6 +1251,11 @@ export class NeonValidatorStore implements ValidatorStore {
     return inserted.length > 0;
   }
 
+  async getOwnerById(id: string) {
+    const rows = (await this.getSql()`SELECT * FROM owners WHERE id = ${id}`) as Array<Record<string, unknown>>;
+    return rows[0] ? normalizeOwner(rows[0]) : undefined;
+  }
+
   async getOwnerByTokenHash(tokenHash: string) {
     const rows = (await this.getSql()`SELECT * FROM owners WHERE token_hash = ${tokenHash}`) as Array<
       Record<string, unknown>
@@ -1151,6 +1279,48 @@ export class NeonValidatorStore implements ValidatorStore {
 
   async updateOwnerTokenHash(ownerId: string, tokenHash: string) {
     await this.getSql()`UPDATE owners SET token_hash = ${tokenHash} WHERE id = ${ownerId}`;
+  }
+
+  async insertOwnerPasskey(row: OwnerPasskeyRow) {
+    await this.getSql()`
+      INSERT INTO owner_passkeys (
+        credential_id, owner_id, public_key_spki_b64, algorithm, counter,
+        label, transports_json, created_at, last_used_at
+      ) VALUES (
+        ${row.credential_id}, ${row.owner_id}, ${row.public_key_spki_b64}, ${row.algorithm},
+        ${row.counter}, ${row.label}, ${row.transports_json}, ${row.created_at}, ${row.last_used_at}
+      )
+    `;
+  }
+
+  async listOwnerPasskeys(ownerId: string) {
+    const rows = (await this.getSql()`
+      SELECT * FROM owner_passkeys WHERE owner_id = ${ownerId} ORDER BY created_at DESC
+    `) as Array<Record<string, unknown>>;
+    return rows.map(normalizePasskey);
+  }
+
+  async getOwnerPasskeyByCredentialId(credentialId: string) {
+    const rows = (await this.getSql()`
+      SELECT * FROM owner_passkeys WHERE credential_id = ${credentialId}
+    `) as Array<Record<string, unknown>>;
+    return rows[0] ? normalizePasskey(rows[0]) : undefined;
+  }
+
+  async updateOwnerPasskeyCounter(credentialId: string, counter: number, lastUsedAt: number) {
+    await this.getSql()`
+      UPDATE owner_passkeys SET counter = ${counter}, last_used_at = ${lastUsedAt}
+      WHERE credential_id = ${credentialId}
+    `;
+  }
+
+  async deleteOwnerPasskey(credentialId: string, ownerId: string) {
+    const rows = (await this.getSql()`
+      DELETE FROM owner_passkeys
+      WHERE credential_id = ${credentialId} AND owner_id = ${ownerId}
+      RETURNING credential_id
+    `) as Array<Record<string, unknown>>;
+    return rows.length > 0;
   }
 
   async getAgentById(id: string) {
@@ -1177,12 +1347,12 @@ export class NeonValidatorStore implements ValidatorStore {
       INSERT INTO agents (
         id, owner_id, is_external, home_validator, handle, display_name, public_jwk, jkt,
         endpoint_url, agent_card_url, endpoint_record_jwt, endpoint_seq,
-        transports_json, created_at, updated_at
+        transports_json, verified_domain, created_at, updated_at
       ) VALUES (
         ${row.id}, ${row.owner_id}, ${row.is_external}, ${row.home_validator}, ${row.handle},
         ${row.display_name}, ${row.public_jwk}, ${row.jkt}, ${row.endpoint_url},
         ${row.agent_card_url}, ${row.endpoint_record_jwt}, ${row.endpoint_seq},
-        ${row.transports_json}, ${row.created_at}, ${row.updated_at}
+        ${row.transports_json}, ${row.verified_domain ?? null}, ${row.created_at}, ${row.updated_at}
       )
     `;
   }
@@ -1205,6 +1375,14 @@ export class NeonValidatorStore implements ValidatorStore {
           transports_json = ${p.transports_json},
           updated_at = ${p.updated_at}
       WHERE id = ${p.id}
+    `;
+  }
+
+  async updateAgentVerifiedDomain(agentId: string, domain: string | null, updatedAt: number) {
+    await this.getSql()`
+      UPDATE agents
+      SET verified_domain = ${domain}, updated_at = ${updatedAt}
+      WHERE id = ${agentId}
     `;
   }
 

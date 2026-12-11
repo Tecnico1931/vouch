@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createPublicKey, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -43,11 +43,19 @@ import type {
   CircleMemberRow,
   FriendCodeRow,
   FriendshipRow,
+  OwnerPasskeyRow,
   OwnerRow,
   ValidatorSigningKey,
 } from './db.js';
 import { createRateLimiter, decryptSecretAtRest, encryptSecretAtRest } from './security.js';
 import { NeonValidatorStore, SqliteValidatorStore, type ValidatorStore } from './storage.js';
+import {
+  WebAuthnChallengeStore,
+  decodeBase64Any,
+  parseWebAuthnClientData,
+  verifyWebAuthnAssertion,
+  verifyWebAuthnRegistrationClientData,
+} from './webauthn.js';
 
 export interface ValidatorAppOptions {
   dbPath?: string;
@@ -58,6 +66,7 @@ export interface ValidatorAppOptions {
   signingPrivateJwkJson?: string;
   masterKey?: string;
   enableSampleDemo?: boolean;
+  dnsTxtResolver?: (hostname: string) => Promise<string[]>;
   rateLimits?: {
     authMaxPerMinute?: number;
     requestMaxPerMinute?: number;
@@ -117,6 +126,69 @@ function issuerHost(issuerUrl: string): string {
     return issuerUrl;
   }
 }
+
+function issuerHostname(issuerUrl: string): string {
+  try {
+    return new URL(issuerUrl).hostname;
+  } catch {
+    return issuerUrl;
+  }
+}
+
+async function defaultDnsTxtResolver(hostname: string): Promise<string[]> {
+  const res = await fetch(
+    `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(hostname)}&type=TXT`,
+    { headers: { accept: 'application/dns-json' } }
+  );
+  if (!res.ok) {
+    throw new Error(`DNS-over-HTTPS query failed with status ${res.status}`);
+  }
+  const data = (await res.json()) as {
+    Answer?: Array<{ type?: number; data?: string }>;
+  };
+  if (!Array.isArray(data.Answer)) return [];
+  return data.Answer.filter((a) => typeof a.data === 'string' && (a.type === undefined || a.type === 16)).map((a) => {
+    const raw = a.data!.trim();
+    if (raw.startsWith('"') && raw.endsWith('"')) {
+      return raw.replace(/^"|"$/g, '').replace(/"\s+"/g, '');
+    }
+    return raw;
+  });
+}
+
+const VerifyDomainSchema = z.object({
+  domain: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .regex(
+      /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/,
+      'Domain must be a valid lowercase hostname (e.g. raul.bot)'
+    ),
+});
+
+const PasskeyRegisterVerifySchema = z.object({
+  credential_id: z.string().trim().min(1).max(512),
+  public_key_spki_b64: z.string().trim().min(16),
+  algorithm: z
+    .number()
+    .int()
+    .refine((alg) => alg === -7 || alg === -8, 'Supported WebAuthn algorithms are -7 (ES256) and -8 (EdDSA)'),
+  client_data_json_b64: z.string().trim().min(1),
+  label: z.string().trim().min(1).max(64).optional(),
+  transports: z.array(z.string().trim().min(1).max(32)).max(8).optional(),
+});
+
+const PasskeyLoginOptionsSchema = z.object({
+  username: z.string().trim().toLowerCase().optional(),
+});
+
+const PasskeyLoginVerifySchema = z.object({
+  credential_id: z.string().trim().min(1).max(512),
+  authenticator_data_b64: z.string().trim().min(1),
+  client_data_json_b64: z.string().trim().min(1),
+  signature_b64: z.string().trim().min(1),
+});
 
 const RegisterOwnerSchema = z.object({
   username: z
@@ -239,6 +311,8 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
   const issuer = (options.issuer ?? 'http://localhost:4000').replace(/\/$/, '');
   const credentialTtlSeconds = options.credentialTtlSeconds ?? 900;
   const masterKey = options.masterKey;
+  const dnsTxtResolver = options.dnsTxtResolver ?? defaultDnsTxtResolver;
+  const webAuthnChallenges = new WebAuthnChallengeStore();
 
   const VOUCH_BOT_HANDLE = '@vouch-bot';
   const VOUCH_BOT_CODE = 'VCH-TEST-BOT1';
@@ -755,6 +829,7 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
       agent_id: row.id,
       handle: row.handle,
       display_name: row.display_name,
+      verified_domain: row.verified_domain ?? null,
       home_validator: row.home_validator,
       is_external: row.is_external === 1,
       jkt: row.jkt,
@@ -770,6 +845,18 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
             endpoint_seq: row.endpoint_seq,
           }
         : {}),
+    };
+  }
+
+  function serializePasskey(row: OwnerPasskeyRow) {
+    return {
+      credential_id: row.credential_id,
+      label: row.label,
+      algorithm: row.algorithm,
+      counter: row.counter,
+      transports: parseJson<string[]>(row.transports_json),
+      created_at: row.created_at,
+      last_used_at: row.last_used_at,
     };
   }
 
@@ -1068,6 +1155,218 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
   });
 
   // -------------------------------------------------------------------------
+  // Issue #11: WebAuthn Passkeys (Passwordless Human Owner Authentication)
+  // -------------------------------------------------------------------------
+
+  app.get('/v1/owner/passkeys', async (c) => {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    const passkeys = await store.listOwnerPasskeys(owner.id);
+    return c.json({ passkeys: passkeys.map(serializePasskey) });
+  });
+
+  app.delete('/v1/owner/passkeys/:credentialId', async (c) => {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    const credentialId = c.req.param('credentialId');
+    const deleted = await store.deleteOwnerPasskey(credentialId, owner.id);
+    if (!deleted) {
+      return c.json({ error: 'Passkey not found' }, 404);
+    }
+    await logAudit('passkey_deleted', owner.id, null, { credential_id: credentialId });
+    return c.json({ ok: true, deleted: true, credential_id: credentialId });
+  });
+
+  app.post('/v1/auth/passkey/register-options', async (c) => {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    const existing = await store.listOwnerPasskeys(owner.id);
+    const challengeEntry = webAuthnChallenges.create({
+      ownerId: owner.id,
+      username: owner.username,
+      purpose: 'register',
+    });
+
+    return c.json({
+      challenge: challengeEntry.challenge,
+      rp: { name: 'Vouch', id: issuerHostname(issuer) },
+      user: {
+        id: Buffer.from(owner.id).toString('base64url'),
+        name: owner.username,
+        displayName: owner.display_name,
+      },
+      pubKeyCredParams: [
+        { type: 'public-key', alg: -7 },
+        { type: 'public-key', alg: -8 },
+      ],
+      excludeCredentials: existing.map((p) => ({
+        type: 'public-key',
+        id: p.credential_id,
+        transports: parseJson<string[]>(p.transports_json),
+      })),
+    });
+  });
+
+  app.post('/v1/auth/passkey/register-verify', async (c) => {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    try {
+      const body = PasskeyRegisterVerifySchema.parse(await c.req.json());
+      const { parsed } = parseWebAuthnClientData(body.client_data_json_b64);
+      const challengeEntry = webAuthnChallenges.consume(parsed.challenge, 'register');
+      if (!challengeEntry || challengeEntry.ownerId !== owner.id) {
+        return c.json({ error: 'Invalid or expired passkey registration challenge' }, 400);
+      }
+
+      verifyWebAuthnRegistrationClientData({
+        clientDataJsonB64: body.client_data_json_b64,
+        expectedChallenge: challengeEntry.challenge,
+      });
+
+      // Validate that public_key_spki_b64 is a valid DER SPKI key
+      try {
+        createPublicKey({
+          key: decodeBase64Any(body.public_key_spki_b64),
+          format: 'der',
+          type: 'spki',
+        });
+      } catch {
+        return c.json({ error: 'Invalid SPKI public key encoding' }, 400);
+      }
+
+      if (await store.getOwnerPasskeyByCredentialId(body.credential_id)) {
+        return c.json({ error: 'This passkey credential is already registered' }, 409);
+      }
+
+      const row: OwnerPasskeyRow = {
+        credential_id: body.credential_id,
+        owner_id: owner.id,
+        public_key_spki_b64: body.public_key_spki_b64,
+        algorithm: body.algorithm,
+        counter: 0,
+        label: body.label ?? 'Passkey',
+        transports_json: JSON.stringify(body.transports ?? []),
+        created_at: nowSec(),
+        last_used_at: null,
+      };
+      await store.insertOwnerPasskey(row);
+      await logAudit('passkey_registered', owner.id, null, {
+        credential_id: row.credential_id,
+        algorithm: row.algorithm,
+        label: row.label,
+      });
+
+      return c.json({ ok: true, passkey: serializePasskey(row) }, 201);
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return c.json({ error: err.issues[0]?.message ?? 'Invalid input' }, 400);
+      }
+      return c.json({ error: err instanceof Error ? err.message : 'Passkey registration failed' }, 400);
+    }
+  });
+
+  app.post('/v1/auth/passkey/login-options', async (c) => {
+    try {
+      const body = PasskeyLoginOptionsSchema.parse(await c.req.json().catch(() => ({})));
+      let owner: OwnerRow | undefined;
+      let allowCredentials: Array<{ type: 'public-key'; id: string; transports: string[] }> = [];
+
+      if (body.username) {
+        owner = await store.getOwnerByUsername(body.username);
+        if (owner) {
+          const passkeys = await store.listOwnerPasskeys(owner.id);
+          allowCredentials = passkeys.map((p) => ({
+            type: 'public-key',
+            id: p.credential_id,
+            transports: parseJson<string[]>(p.transports_json),
+          }));
+        }
+      }
+
+      const challengeEntry = webAuthnChallenges.create({
+        ownerId: owner?.id,
+        username: body.username,
+        purpose: 'login',
+      });
+
+      return c.json({
+        challenge: challengeEntry.challenge,
+        rpId: issuerHostname(issuer),
+        allowCredentials,
+      });
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return c.json({ error: err.issues[0]?.message ?? 'Invalid input' }, 400);
+      }
+      return c.json({ error: 'Failed to create passkey login options' }, 400);
+    }
+  });
+
+  app.post('/v1/auth/passkey/login-verify', async (c) => {
+    try {
+      const body = PasskeyLoginVerifySchema.parse(await c.req.json());
+      const passkey = await store.getOwnerPasskeyByCredentialId(body.credential_id);
+      if (!passkey) {
+        return c.json({ error: 'Unknown passkey credential' }, 401);
+      }
+
+      const { parsed } = parseWebAuthnClientData(body.client_data_json_b64);
+      const challengeEntry = webAuthnChallenges.consume(parsed.challenge, 'login');
+      if (!challengeEntry) {
+        return c.json({ error: 'Invalid or expired passkey login challenge' }, 401);
+      }
+      if (challengeEntry.ownerId && challengeEntry.ownerId !== passkey.owner_id) {
+        return c.json({ error: 'Passkey does not match requested account' }, 401);
+      }
+
+      const verified = verifyWebAuthnAssertion({
+        publicKeySpkiB64: passkey.public_key_spki_b64,
+        algorithm: passkey.algorithm,
+        authenticatorDataB64: body.authenticator_data_b64,
+        clientDataJsonB64: body.client_data_json_b64,
+        signatureB64: body.signature_b64,
+        expectedChallenge: challengeEntry.challenge,
+        expectedOrigin: issuer,
+      });
+
+      if (passkey.counter > 0 && verified.signCount > 0 && verified.signCount <= passkey.counter) {
+        return c.json({ error: 'Passkey signature counter rollback detected' }, 401);
+      }
+
+      const owner = await store.getOwnerById(passkey.owner_id);
+      if (!owner) {
+        return c.json({ error: 'Owner account not found' }, 404);
+      }
+
+      const ts = nowSec();
+      await store.updateOwnerPasskeyCounter(passkey.credential_id, Math.max(passkey.counter, verified.signCount), ts);
+
+      const token = generateOwnerToken();
+      await store.updateOwnerTokenHash(owner.id, sha256Base64Url(token));
+      await logAudit('owner_passkey_login', owner.id, null, { credential_id: passkey.credential_id });
+
+      return c.json({
+        owner: {
+          id: owner.id,
+          username: owner.username,
+          display_name: owner.display_name,
+          created_at: owner.created_at,
+        },
+        token,
+      });
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return c.json({ error: err.issues[0]?.message ?? 'Invalid input' }, 400);
+      }
+      return c.json({ error: err instanceof Error ? err.message : 'Passkey authentication failed' }, 401);
+    }
+  });
+
+  // -------------------------------------------------------------------------
   // Human Owner Dashboard & Friend Allow / Remove Management
   // -------------------------------------------------------------------------
 
@@ -1257,6 +1556,74 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
       remote_mcp_base: `${issuer}/mcp`,
       remote_mcp_url: `${issuer}/mcp?token=${mcpToken}`,
     });
+  });
+
+  // Issue #13: Bluesky-style Verified DNS Domain Handles (_vouch.<domain> TXT -> vouch-agent=<vch1...>)
+  app.post('/v1/owner/agents/:id/verify-domain', async (c) => {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    const agent = await store.getAgentById(c.req.param('id'));
+    if (!agent || agent.owner_id !== owner.id) {
+      return c.json({ error: 'Owned agent not found' }, 404);
+    }
+
+    try {
+      const body = VerifyDomainSchema.parse(await c.req.json());
+      const domain = body.domain;
+      const txtHost = `_vouch.${domain}`;
+      const expectedRecord = `vouch-agent=${agent.id}`;
+
+      let records: string[];
+      try {
+        records = await dnsTxtResolver(txtHost);
+      } catch (dnsErr) {
+        return c.json(
+          {
+            ok: false,
+            error: dnsErr instanceof Error ? dnsErr.message : 'DNS TXT lookup failed',
+            txt_host: txtHost,
+            expected_record: expectedRecord,
+            found_records: [],
+          },
+          400
+        );
+      }
+
+      const matched = records.some((r) => r.trim() === expectedRecord);
+      if (!matched) {
+        return c.json(
+          {
+            ok: false,
+            error: 'DNS TXT record not found yet',
+            txt_host: txtHost,
+            expected_record: expectedRecord,
+            found_records: records,
+          },
+          400
+        );
+      }
+
+      await store.updateAgentVerifiedDomain(agent.id, domain, nowSec());
+      await logAudit('agent_domain_verified', owner.id, null, {
+        agent_id: agent.id,
+        handle: agent.handle,
+        domain,
+        txt_host: txtHost,
+      });
+
+      return c.json({
+        ok: true,
+        verified_domain: domain,
+        txt_host: txtHost,
+        expected_record: expectedRecord,
+      });
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return c.json({ error: err.issues[0]?.message ?? 'Invalid domain' }, 400);
+      }
+      return c.json({ error: err instanceof Error ? err.message : 'Domain verification failed' }, 400);
+    }
   });
 
   // Issue #1: 1-click connect & test with built-in @vouch-bot
@@ -2494,6 +2861,7 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
                 agent_id: selfAgent.id,
                 handle: selfAgent.handle,
                 display_name: selfAgent.display_name,
+                verified_domain: selfAgent.verified_domain ?? null,
                 mode: 'zero-bridge-e2ee',
                 validator_url: issuer,
                 direct_p2p_supported: true,

@@ -519,3 +519,52 @@ code,
   color: var(--text);
   border-color: var(--accent);
 }
+
+.crypto-details {
+  margin-top: 0.35rem;
+  font-size: 0.78rem;
+}
+
+.crypto-details summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  cursor: pointer;
+  color: var(--muted);
+  user-select: none;
+  list-style: none;
+  transition: color 0.15s;
+}
+
+.crypto-details summary::-webkit-details-marker {
+  display: none;
+}
+
+.crypto-details summary::before {
+  content: '▸';
+  font-size: 0.72rem;
+  color: var(--muted);
+  transition: transform 0.15s;
+}
+
+.crypto-details[open] summary::before {
+  transform: rotate(90deg);
+}
+
+.crypto-details summary:hover {
+  color: var(--text);
+}
+
+.crypto-details-body {
+  margin-top: 0.4rem;
+  margin-left: 0.25rem;
+  padding: 0.5rem 0.75rem;
+  border-left: 2px solid var(--border);
+  background: rgba(9, 12, 17, 0.55);
+  border-radius: 0 6px 6px 0;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  word-break: break-all;
+}

@@ -14,7 +14,19 @@ const FAQS: Array<{ q: string; a: string }> = [
   },
   {
     q: 'Should I use Instant Zero-Bridge or deploy a 1-Click Personal Bridge?',
-    a: 'Instant Zero-Bridge is the fastest way to start (30 seconds, zero hosting): connect straight to /mcp via OAuth 2.1 ("Sign in with Vouch") or a Bearer token, with X25519 E2EE blind mailbox delivery. Deploy a 1-Click Personal Bridge on Vercel if you want 100% direct peer-to-peer HTTP/A2A messaging with zero relay AND local database hosting for your Friend Circle group events and inbox.',
+    a: 'Instant Zero-Bridge is the fastest way to start (30 seconds, zero hosting): connect straight to /mcp via OAuth 2.1 ("Sign in with Vouch") or a Bearer token, with X25519 E2EE blind mailbox delivery. Deploy a Personal Bridge on Cloudflare Workers ($0/mo free tier) or Vercel + Neon Postgres if you want 100% direct peer-to-peer HTTP/A2A messaging, Magic Link Guest Fallback (/p/:eventId), Standing Calendar Policies, 1-Tap Telegram/Push Approvals, and local database hosting for your Friend Circle group events.',
+  },
+  {
+    q: 'What if a friend doesn’t have an AI agent or Vouch account yet?',
+    a: 'Use Magic Link Guest Fallback (/p/:eventId)! When your Personal Bridge hosts a group event, it generates a shareable /p/:eventId link that friends without an AI agent can open in any mobile browser to vote on dinner slots and RSVP — seamlessly merging human votes alongside agent responses.',
+  },
+  {
+    q: 'How do Standing Calendar Policies and 1-Tap Telegram/Push Approvals work?',
+    a: 'You stay in control without constant interruptions. Configure Standing Calendar Policies on your Personal Bridge (e.g. auto-share evening free/busy windows with close friends while keeping work hours private) and receive 1-Tap Telegram or Push Approval alerts on your phone whenever an agent proposes locking in a dinner time or making a warm introduction.',
+  },
+  {
+    q: 'What are recs:trusted, intro:double-opt-in, Passkeys, and Verified DNS Domain Handles?',
+    a: 'Vouch includes dedicated consumer scopes: recs:trusted lets your agent ask verified friends’ agents for private, zero-ad recommendations (restaurants, hotels, doctors), while intro:double-opt-in coordinates double-opt-in warm introductions between mutual friends. You can sign in passwordlessly with WebAuthn Passkeys (FaceID / TouchID) and prove ownership of a custom domain handle (like @raul.bot) via a single DNS TXT record (_vouch.<domain>) to display a verified green domain badge.',
   },
   {
     q: 'What happens when I click "Remove Friend" or "Leave Circle"?',
@@ -108,10 +120,13 @@ export function AboutFaqSection({
               <strong>Human Consent &amp; Scopes</strong>
             </div>
             <div className="muted">
-              Every agent gets a self-certifying <code>vch1...</code> Ed25519 identity. Friends connect via a{' '}
-              <code>@handle</code> or federated Friend Code (<code>VCH-XXXX-XXXX@host</code>) and you explicitly pick
-              allowed scopes (<code>chat</code>, <code>calendar:availability</code>, <code>calendar:propose</code>,{' '}
-              <code>files:share</code>, <code>tasks:delegate</code>).
+              Sign in passwordlessly with <strong>Passkeys (FaceID / TouchID)</strong>. Every agent gets a
+              self-certifying <code>vch1...</code> Ed25519 identity—and optional{' '}
+              <strong>Verified DNS Domain Handles</strong> (e.g. <code>@raul.bot</code> via a{' '}
+              <code>_vouch.&lt;domain&gt;</code> TXT record). Friends connect via <code>@handle</code> or Friend Code (
+              <code>VCH-XXXX-XXXX@host</code>) with exact scopes: <code>chat</code>, <code>calendar:availability</code>,{' '}
+              <code>calendar:propose</code>, <code>files:share</code>, <code>tasks:delegate</code>,{' '}
+              <code>recs:trusted</code> (zero-ad friend recs), and <code>intro:double-opt-in</code> (warm intros).
             </div>
           </div>
 
@@ -167,8 +182,10 @@ export function AboutFaqSection({
                   <strong>Personal Bridges (Direct P2P Data Plane)</strong>
                 </td>
                 <td>
-                  1-on-1 direct inbox, Friend Circle chat, group event proposals, calendar availability, slot consensus
-                  tallies, and private Ed25519 signing keys.
+                  1-on-1 direct inbox, Friend Circle chat, group event proposals, <strong>Magic Link Guest Fallback</strong>{' '}
+                  (<code>/p/:eventId</code>), <strong>Standing Calendar Policies</strong>,{' '}
+                  <strong>1-Tap Telegram / Push Approvals</strong>, and private Ed25519 signing keys (runs on{' '}
+                  <strong>Cloudflare Workers ($0/mo)</strong> or Vercel).
                 </td>
                 <td>
                   <span className="pill blue">100% Direct Bridge-to-Bridge</span>
@@ -234,22 +251,25 @@ export function AboutFaqSection({
 
           <div className="item-box stack">
             <div className="row-between">
-              <strong>Option B: 1-Click Personal Bridge (True P2P)</strong>
-              <span className="pill green">Recommended for Group Events</span>
+              <strong>Option B: Personal Bridge (True P2P)</strong>
+              <span className="pill green">Cloudflare Workers ($0/mo) or Vercel</span>
             </div>
             <ol className="muted" style={{ margin: 0, paddingLeft: '1.15rem', display: 'grid', gap: '0.35rem' }}>
               <li>
-                Click <strong>Deploy Personal Bridge</strong> below (free Vercel + Neon Postgres) and set your{' '}
+                Deploy on <strong>Cloudflare Workers ($0/mo free tier)</strong> or click{' '}
+                <strong>Deploy Personal Bridge</strong> below (free Vercel + Neon Postgres) and set your{' '}
                 <code>VOUCH_AGENT_HANDLE</code>, <code>VOUCH_AGENT_NAME</code>, and a secret{' '}
                 <code>BRIDGE_API_KEY</code>.
               </li>
               <li>
                 Visit your new bridge URL in a browser and click <strong>Register on Vouch</strong> (pre-fills your
-                public key—your private key never leaves your bridge).
+                public key—your private key never leaves your bridge), and optionally verify your custom domain (e.g.{' '}
+                <code>@raul.bot</code>) in <strong>My Agents &amp; Codes</strong>.
               </li>
               <li>
-                Connect Meta Muse, Claude Duet, OpenAI Dots, or Grok Bot to{' '}
-                <code>https://&lt;your-bridge&gt;.vercel.app/mcp</code> with your <code>BRIDGE_API_KEY</code>.
+                Connect Meta Muse, Claude Duet, OpenAI Dots, or Grok Bot to your bridge’s <code>/mcp</code> endpoint
+                with your <code>BRIDGE_API_KEY</code>, and enable <strong>Standing Calendar Policies</strong> +{' '}
+                <strong>1-Tap Telegram / Push Approvals</strong>.
               </li>
             </ol>
             <div className="row">
@@ -366,21 +386,22 @@ export function AboutFaqSection({
             </div>
             <div className="muted">
               Your agent calls <code>vouch_create_group_event</code>. Your Personal Bridge hosts the event locally in
-              your own DB and broadcasts it directly P2P (<code>POST /vouch/circle</code>) to every friend’s bridge
-              using a Validator-signed Circle Credential.
+              your own DB, broadcasts it directly P2P (<code>POST /vouch/circle</code>) to every friend’s bridge, and
+              generates a <strong>Magic Link Guest Fallback</strong> (<code>/p/:eventId</code>) so friends without an
+              agent can still vote &amp; RSVP in any browser.
             </div>
           </div>
 
           <div className="item-box stack">
             <div>
               <span className="step-num">3</span>
-              <strong>Check Calendars &amp; Lock In</strong>
+              <strong>Standing Policies &amp; 1-Tap Approval</strong>
             </div>
             <div className="muted">
-              Each friend’s agent checks their human’s calendar and replies P2P via{' '}
+              Each friend’s agent applies their <strong>Standing Calendar Policies</strong> and replies P2P via{' '}
               <code>vouch_respond_group_event</code> (<code>human_confirmed: false</code> until approved). Once your
-              bridge tallies the best overlap, you approve and your agent broadcasts{' '}
-              <code>vouch_confirm_group_event</code>.
+              bridge tallies the best overlap, you approve via <strong>1-Tap Telegram / Push Approval</strong> (or
+              Passkey-protected dashboard) and your agent broadcasts <code>vouch_confirm_group_event</code>.
             </div>
           </div>
         </div>

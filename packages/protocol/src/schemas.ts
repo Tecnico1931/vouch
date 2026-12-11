@@ -16,6 +16,8 @@ export const STANDARD_SCOPES = [
   'calendar:propose',
   'files:share',
   'tasks:delegate',
+  'recs:trusted',
+  'intro:double-opt-in',
 ] as const;
 
 export const ScopeSchema = z

@@ -25,6 +25,37 @@ import {
   computeLocalEventConsensus,
   type BridgeCircleStore,
 } from './circle-store.js';
+import {
+  buildGuestEventUrl,
+  renderGuestEventHtml,
+  verifyGuestEventToken,
+} from './guest-links.js';
+import {
+  evaluateSlotsAgainstBusy,
+  fetchIcsBusyIntervals,
+  type BusyInterval,
+} from './calendar.js';
+import {
+  MemoryPolicyStore,
+  NeonPolicyStore,
+  type BridgePolicyStore,
+} from './policy.js';
+import {
+  MemoryApprovalStore,
+  NeonApprovalStore,
+  notifyHumanApproval,
+  renderApprovalActionHtml,
+  signApprovalToken,
+  verifyApprovalToken,
+  type ApprovalItem,
+  type BridgeApprovalStore,
+} from './approvals.js';
+import {
+  MemoryRecsStore,
+  NeonRecsStore,
+  type BridgeRecsStore,
+  type TrustedRecommendation,
+} from './recs.js';
 
 export interface BridgeAppOptions {
   client: VouchAgentClient;
@@ -33,8 +64,13 @@ export interface BridgeAppOptions {
   databaseUrl?: string;
   inboxStore?: BridgeInboxStore;
   circleStore?: BridgeCircleStore;
+  policyStore?: BridgePolicyStore;
+  approvalStore?: BridgeApprovalStore;
+  recsStore?: BridgeRecsStore;
   webhookUrl?: string;
   webhookSecret?: string;
+  telegramBotToken?: string;
+  telegramChatId?: string;
   personaBio?: string;
   fetchImpl?: typeof fetch;
 }
@@ -58,7 +94,128 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
     (options.databaseUrl ? new NeonCircleStore(options.databaseUrl) : new MemoryCircleStore());
   await circleStore.init();
 
+  const policyStore: BridgePolicyStore =
+    options.policyStore ??
+    (options.databaseUrl ? new NeonPolicyStore(options.databaseUrl) : new MemoryPolicyStore());
+  await policyStore.init();
+
+  const approvalStore: BridgeApprovalStore =
+    options.approvalStore ??
+    (options.databaseUrl ? new NeonApprovalStore(options.databaseUrl) : new MemoryApprovalStore());
+  await approvalStore.init();
+
+  const recsStore: BridgeRecsStore =
+    options.recsStore ??
+    (options.databaseUrl ? new NeonRecsStore(options.databaseUrl) : new MemoryRecsStore());
+  await recsStore.init();
+
   const nowSec = () => Math.floor(Date.now() / 1000);
+
+  async function computeMyAvailability(slots: Array<{ id: string; label: string }>) {
+    const policy = await policyStore.get();
+    let busy: BusyInterval[] = [];
+    if (policy.ics_calendar_url) {
+      try {
+        busy = await fetchIcsBusyIntervals(policy.ics_calendar_url, fetchFn);
+      } catch {
+        busy = [];
+      }
+    }
+    const evaluated = evaluateSlotsAgainstBusy(slots, busy, {
+      quietStartHour: policy.quiet_hours_start,
+      quietEndHour: policy.quiet_hours_end,
+    });
+    return { ...evaluated, policy, ics_checked: Boolean(policy.ics_calendar_url) };
+  }
+
+  async function queueApproval(params: {
+    kind: ApprovalItem['kind'];
+    title: string;
+    summary: string;
+    fromHandle: string;
+    payload: Record<string, unknown>;
+  }) {
+    const item = await approvalStore.create({
+      id: `apr_${randomUUID().replace(/-/g, '')}`,
+      kind: params.kind,
+      title: params.title,
+      summary: params.summary,
+      from_handle: params.fromHandle,
+      payload: params.payload,
+      status: 'pending',
+      created_at: nowSec(),
+      resolved_at: null,
+    });
+    const notify = await notifyHumanApproval({
+      item,
+      bridgeBaseUrl: client.endpointUrl,
+      secret: apiKey,
+      telegramBotToken: options.telegramBotToken,
+      telegramChatId: options.telegramChatId,
+      webhookUrl: options.webhookUrl,
+      webhookSecret: options.webhookSecret,
+      fetchImpl: fetchFn,
+    });
+    return { item, ...notify };
+  }
+
+  async function executeApprovedItem(item: ApprovalItem): Promise<Record<string, unknown> | null> {
+    if (item.kind === 'group_event_rsvp') {
+      const circleId = String(item.payload.circle_id ?? '');
+      const eventId = String(item.payload.event_id ?? '');
+      const slotIds = Array.isArray(item.payload.available_slot_ids)
+        ? item.payload.available_slot_ids.map(String)
+        : [];
+      if (circleId && eventId) {
+        const ts = nowSec();
+        await circleStore.upsertResponse({
+          event_id: eventId,
+          agent_id: client.agentId,
+          handle: client.handle,
+          rsvp: 'yes',
+          available_slot_ids: slotIds,
+          preferred_slot_id: slotIds[0] ?? null,
+          notes: typeof item.payload.notes === 'string' ? item.payload.notes : 'Confirmed via 1-tap approval',
+          human_confirmed: true,
+          updated_at: ts,
+        });
+        await client
+          .sendCircleDirect(circleId, {
+            type: 'group_event.respond',
+            circle_id: circleId,
+            event_id: eventId,
+            rsvp: 'yes',
+            available_slot_ids: slotIds,
+            preferred_slot_id: slotIds[0] ?? null,
+            notes: typeof item.payload.notes === 'string' ? item.payload.notes : 'Confirmed via 1-tap approval',
+            human_confirmed: true,
+            updated_at: ts,
+          })
+          .catch(() => {});
+        return { synced_circle_rsvp: true, circle_id: circleId, event_id: eventId };
+      }
+    }
+    if (item.kind === 'group_event_confirm') {
+      const circleId = String(item.payload.circle_id ?? '');
+      const eventId = String(item.payload.event_id ?? '');
+      const slotId = String(item.payload.slot_id ?? '');
+      if (circleId && eventId && slotId) {
+        const ts = nowSec();
+        await circleStore.updateEventStatus(eventId, 'confirmed', slotId, ts);
+        await client
+          .sendCircleDirect(circleId, {
+            type: 'group_event.confirm',
+            circle_id: circleId,
+            event_id: eventId,
+            slot_id: slotId,
+            confirmed_at: ts,
+          })
+          .catch(() => {});
+        return { confirmed_event: true, circle_id: circleId, event_id: eventId, slot_id: slotId };
+      }
+    }
+    return null;
+  }
 
   async function activeCircleHandles(circleId: string, validatorUrl?: string): Promise<string[]> {
     try {
@@ -584,6 +741,7 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
 
         const activeHandles = fanout.members.map((m) => m.handle);
         const consensus = computeLocalEventConsensus(ev, await circleStore.listResponses(eventId), activeHandles);
+        const guestInviteUrl = buildGuestEventUrl(client.endpointUrl, eventId, apiKey);
         return {
           content: [
             {
@@ -593,6 +751,7 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
                   ok: true,
                   relayed_through_validator: false,
                   stored_on_validator: false,
+                  guest_invite_url: guestInviteUrl,
                   event: consensus,
                   p2p_deliveries: fanout.deliveries,
                 },
@@ -753,6 +912,297 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
       }
     );
 
+    // Issue #6: Magic Link Guest Fallback for Non-Vouch Friends
+    mcp.tool(
+      'vouch_get_guest_event_link',
+      'Generate a signed 1-tap Magic Guest Link (/p/:eventId) so friends who do NOT use Vouch yet can vote on time slots in 3 seconds from their phone.',
+      {
+        event_id: z.string().startsWith('evt_'),
+      },
+      async ({ event_id }) => {
+        const ev = await circleStore.getEvent(event_id);
+        if (!ev) {
+          return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'Event not found on this bridge' }) }] };
+        }
+        const url = buildGuestEventUrl(client.endpointUrl, event_id, apiKey);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  event_id,
+                  title: ev.title,
+                  guest_invite_url: url,
+                  stored_on_validator: false,
+                  note: 'Share this link with friends not on Vouch yet — their votes update your local consensus immediately.',
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+    );
+
+    // Issue #9: Real Calendar Free/Busy & Standing Negotiation Policy
+    mcp.tool(
+      'vouch_get_standing_policy',
+      'Read your Personal Bridge standing negotiation policy (quiet hours, ICS calendar feed status, budget ceiling, dietary notes, auto-draft preferences).',
+      {},
+      async () => {
+        const policy = await policyStore.get();
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ...policy,
+                  ics_calendar_configured: Boolean(policy.ics_calendar_url),
+                  ics_calendar_url: policy.ics_calendar_url ? '[configured — hidden for privacy]' : null,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+    );
+
+    mcp.tool(
+      'vouch_set_standing_policy',
+      'Update your Personal Bridge standing rules (quiet hours, secret ICS calendar URL for private free/busy checks, max dinner budget, dietary notes, natural-language rules).',
+      {
+        auto_draft_group_events: z.boolean().optional(),
+        auto_reply_calendar_availability: z.boolean().optional(),
+        ics_calendar_url: z.string().url().nullable().optional(),
+        quiet_hours_start: z.number().int().min(0).max(23).optional(),
+        quiet_hours_end: z.number().int().min(0).max(23).optional(),
+        max_budget_usd: z.number().min(0).nullable().optional(),
+        dietary_notes: z.string().max(240).nullable().optional(),
+        natural_language_rules: z.string().max(600).nullable().optional(),
+      },
+      async (patch) => {
+        const updated = await policyStore.update(patch);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  policy: {
+                    ...updated,
+                    ics_calendar_configured: Boolean(updated.ics_calendar_url),
+                    ics_calendar_url: updated.ics_calendar_url ? '[configured — hidden for privacy]' : null,
+                  },
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+    );
+
+    mcp.tool(
+      'vouch_check_my_availability',
+      'Check candidate time slots against your private ICS calendar free/busy blocks and standing quiet hours (never leaks event titles).',
+      {
+        proposed_slots: z.array(z.string().min(1)).min(1).max(12),
+      },
+      async ({ proposed_slots }) => {
+        const slots = proposed_slots.map((label, idx) => ({ id: `slot_${idx + 1}`, label }));
+        const res = await computeMyAvailability(slots);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  ics_checked: res.ics_checked,
+                  available_slot_ids: res.availableSlotIds,
+                  busy_slot_ids: res.busySlotIds,
+                  available_labels: slots.filter((s) => res.availableSlotIds.includes(s.id)).map((s) => s.label),
+                  notes: res.notes,
+                  dietary_notes: res.policy.dietary_notes,
+                  max_budget_usd: res.policy.max_budget_usd,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+    );
+
+    // Issue #10: 1-Tap Human Approval Queue
+    mcp.tool(
+      'vouch_list_approvals',
+      'List pending or resolved human approval items queued on your Personal Bridge (group event RSVPs, warm intros, friend actions).',
+      {
+        status: z.enum(['pending', 'approved', 'declined']).optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+      },
+      async ({ status, limit }) => {
+        const items = await approvalStore.list({ status, limit });
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ count: items.length, approvals: items }, null, 2) }],
+        };
+      }
+    );
+
+    mcp.tool(
+      'vouch_resolve_approval',
+      'Approve or decline a queued human approval item ONLY after your human explicitly confirms.',
+      {
+        approval_id: z.string().startsWith('apr_'),
+        decision: z.enum(['approved', 'declined']),
+      },
+      async ({ approval_id, decision }) => {
+        const resolved = await approvalStore.resolve(approval_id, decision, nowSec());
+        if (!resolved) {
+          return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'Approval item not found' }) }] };
+        }
+        const sideEffect = decision === 'approved' ? await executeApprovedItem(resolved) : null;
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, approval: resolved, side_effect: sideEffect }, null, 2) }],
+        };
+      }
+    );
+
+    // Issue #12: Scoped Micro-Protocols — Trusted Friend Recommendations (recs:trusted) & Double-Opt-In Warm Intros (intro:double-opt-in)
+    mcp.tool(
+      'vouch_save_recommendation',
+      'Save a trusted personal recommendation (restaurant, hotel, doctor, contractor, book, product) privately inside your Personal Bridge vault so verified friends with recs:trusted scope can ask your agent.',
+      {
+        name: z.string().min(2).max(120),
+        category: z.string().min(2).max(48).describe('e.g. restaurant, hotel, doctor, contractor, book'),
+        city: z.string().max(80).optional(),
+        notes: z.string().min(2).max(400),
+        rating: z.number().int().min(1).max(5).optional(),
+        url: z.string().url().optional(),
+        tags: z.array(z.string()).max(12).optional(),
+        visibility: z.enum(['friends', 'circles']).default('friends'),
+      },
+      async ({ name, category, city, notes, rating, url, tags, visibility }) => {
+        const rec: TrustedRecommendation = {
+          id: `rec_${randomUUID().replace(/-/g, '')}`,
+          name,
+          category,
+          city: city ?? null,
+          notes,
+          rating: rating ?? null,
+          url: url ?? null,
+          tags: tags ?? [],
+          visibility,
+          created_at: nowSec(),
+        };
+        await recsStore.add(rec);
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, stored_on_validator: false, recommendation: rec }, null, 2) }],
+        };
+      }
+    );
+
+    mcp.tool(
+      'vouch_ask_friends_recommendations',
+      'Query all approved friends who granted you recs:trusted scope DIRECTLY Peer-to-Peer (/vouch/recs) for trusted word-of-mouth recommendations — zero ads, zero SEO slop.',
+      {
+        category: z.string().optional().describe('e.g. restaurant, hotel, doctor, contractor'),
+        city: z.string().optional().describe('e.g. Tokyo, NYC, Austin'),
+        query: z.string().optional().describe('Keyword search, e.g. sushi, boutique, dentist'),
+        validator_url: z.string().url().optional(),
+      },
+      async ({ category, city, query, validator_url }) => {
+        const { friends } = await client.listFriends(validator_url);
+        const eligible = friends.filter((f) => f.granted_to_me.includes('recs:trusted'));
+        const results: Array<Record<string, unknown>> = [];
+        for (const f of eligible) {
+          try {
+            const res = await client.sendDirect(
+              f.peer.handle,
+              { category, city, q: query },
+              { path: '/vouch/recs', validatorUrl: validator_url }
+            );
+            results.push({
+              friend: f.peer.handle,
+              ok: res.ok,
+              status: res.status,
+              relayed_through_validator: false,
+              response: res.body,
+            });
+          } catch (err) {
+            results.push({
+              friend: f.peer.handle,
+              ok: false,
+              error: err instanceof Error ? err.message : 'Friend bridge unreachable',
+            });
+          }
+        }
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  queried_friends_count: eligible.length,
+                  relayed_through_validator: false,
+                  results,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+    );
+
+    mcp.tool(
+      'vouch_request_warm_intro',
+      'Ask a mutual friend agent directly Peer-to-Peer (/vouch/intro, requires intro:double-opt-in scope) for a double-opt-in warm introduction — queued for their human approval.',
+      {
+        mutual_friend: z.string().describe('Mutual friend @handle or vch1... address'),
+        target_person: z.string().describe('Who you want an introduction to (name, role, or @handle)'),
+        context: z.string().min(5).max(500).describe('Short reason & forwardable blurb for the warm intro'),
+        validator_url: z.string().url().optional(),
+      },
+      async ({ mutual_friend, target_person, context, validator_url }) => {
+        const res = await client.sendDirect(
+          mutual_friend,
+          { target_person, context, requested_at: new Date().toISOString() },
+          { path: '/vouch/intro', validatorUrl: validator_url }
+        );
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ok: res.ok,
+                  status: res.status,
+                  direct_url: res.directUrl,
+                  relayed_through_validator: false,
+                  peer_response: res.body,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+    );
+
     return mcp;
   }
 
@@ -872,6 +1322,8 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
         { id: 'calendar:propose', name: 'Calendar Proposal', required_scope: 'calendar:propose' },
         { id: 'files:share', name: 'Direct File Exchange', required_scope: 'files:share' },
         { id: 'tasks:delegate', name: 'Delegate A2A Task', required_scope: 'tasks:delegate' },
+        { id: 'recs:trusted', name: 'Trusted Friend Recommendations', required_scope: 'recs:trusted' },
+        { id: 'intro:double-opt-in', name: 'Double-Opt-In Warm Introductions', required_scope: 'intro:double-opt-in' },
       ],
       authentication: { schemes: [`vouch-v${VOUCH_VERSION}`] },
       vouch: {
@@ -953,6 +1405,30 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
     await inbox.append(msg);
     await notifyWebhook(msg);
 
+    // Issue #9: Optional autonomous calendar free/busy reply (zero event titles leaked!)
+    let availabilityReply: Record<string, unknown> | undefined;
+    if (action === 'calendar:availability') {
+      const policy = await policyStore.get();
+      if (policy.auto_reply_calendar_availability) {
+        const rawSlots = Array.isArray(body.data?.proposed_slots)
+          ? (body.data?.proposed_slots as unknown[]).map((s, idx) =>
+              typeof s === 'string'
+                ? { id: `slot_${idx + 1}`, label: s }
+                : { id: String((s as { id?: string }).id ?? `slot_${idx + 1}`), label: String((s as { label?: string }).label ?? '') }
+            )
+          : [];
+        if (rawSlots.length > 0) {
+          const check = await computeMyAvailability(rawSlots);
+          availabilityReply = {
+            available_slot_ids: check.availableSlotIds,
+            busy_slot_ids: check.busySlotIds,
+            notes: check.notes,
+            ics_checked: check.ics_checked,
+          };
+        }
+      }
+    }
+
     return c.json({
       ok: true,
       delivered_to_personal_bridge: true,
@@ -964,6 +1440,7 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
         agent_id: peer.agentId,
         scopes: peer.scopes,
       },
+      ...(availabilityReply ? { availability: availabilityReply } : {}),
     });
   });
 
@@ -1075,6 +1552,45 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
           data: { event_id: packet.event_id },
           created_at: packet.created_at,
         });
+
+        // Issue #9 + #10: Auto-evaluate proposed slots against real ICS calendar + standing rules & queue 1-tap human approval!
+        const policy = await policyStore.get();
+        if (policy.auto_draft_group_events && packet.proposed_slots.length > 0) {
+          const avail = await computeMyAvailability(packet.proposed_slots);
+          const labels = packet.proposed_slots
+            .filter((s) => avail.availableSlotIds.includes(s.id))
+            .map((s) => s.label);
+          const queued = await queueApproval({
+            kind: 'group_event_rsvp',
+            title: `Group Event: ${packet.title}`,
+            summary: `${peer.handle} proposed "${packet.title}"${packet.location ? ` at ${packet.location}` : ''}. Open slots: ${labels.join(', ') || 'none matched'}.`,
+            fromHandle: peer.handle,
+            payload: {
+              circle_id: packet.circle_id,
+              event_id: packet.event_id,
+              available_slot_ids: avail.availableSlotIds,
+              notes: policy.dietary_notes ?? avail.notes,
+            },
+          });
+          return c.json({
+            ok: true,
+            delivered_to_personal_bridge: true,
+            relayed_through_validator: false,
+            stored_on_validator: false,
+            responder: client.handle,
+            circle_id: peer.circleId,
+            packet_type: packet.type,
+            verified_sender: { handle: peer.handle, agent_id: peer.agentId },
+            approval_queued_id: queued.item.id,
+            auto_response: {
+              rsvp: avail.availableSlotIds.length > 0 ? 'yes' : 'maybe',
+              available_slot_ids: avail.availableSlotIds,
+              preferred_slot_id: avail.availableSlotIds[0] ?? null,
+              notes: `${avail.notes}${policy.dietary_notes ? ` · Dietary: ${policy.dietary_notes}` : ''} (Agent draft — awaiting human 1-tap confirm)`,
+              human_confirmed: false,
+            },
+          });
+        }
       } else if (packet.type === 'group_event.respond') {
         await circleStore.upsertResponse({
           event_id: packet.event_id,
@@ -1108,5 +1624,197 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
     }
   });
 
-  return { app, client, verifier, inbox, circleStore };
+  // Issue #12: Direct P2P Trusted Recommendations endpoint (recs:trusted)
+  app.post('/vouch/recs', honoVouchMiddleware(verifier, { requiredScopes: ['recs:trusted'] }), async (c) => {
+    const peer = c.get('vouchPeer');
+    const body = JSON.parse(c.get('vouchRawBody') || '{}') as {
+      category?: string;
+      city?: string;
+      q?: string;
+      limit?: number;
+    };
+    const matches = await recsStore.search({
+      category: body.category,
+      city: body.city,
+      q: body.q,
+      limit: body.limit ?? 10,
+    });
+    return c.json({
+      ok: true,
+      responder: client.handle,
+      relayed_through_validator: false,
+      stored_on_validator: false,
+      verified_requester: peer.handle,
+      count: matches.length,
+      recommendations: matches,
+    });
+  });
+
+  // Issue #12: Direct P2P Double-Opt-In Warm Introduction endpoint (intro:double-opt-in)
+  app.post('/vouch/intro', honoVouchMiddleware(verifier, { requiredScopes: ['intro:double-opt-in'] }), async (c) => {
+    const peer = c.get('vouchPeer');
+    const body = JSON.parse(c.get('vouchRawBody') || '{}') as {
+      target_person?: string;
+      context?: string;
+    };
+    const targetPerson = String(body.target_person ?? '').trim();
+    const context = String(body.context ?? '').trim();
+    if (!targetPerson || !context) {
+      return c.json({ error: 'target_person and context are required' }, 400);
+    }
+    const queued = await queueApproval({
+      kind: 'warm_intro',
+      title: `Warm Intro Request → ${targetPerson}`,
+      summary: `${peer.handle} asked for a double-opt-in intro to ${targetPerson}: "${context}"`,
+      fromHandle: peer.handle,
+      payload: { target_person: targetPerson, context, from_handle: peer.handle, from_agent_id: peer.agentId },
+    });
+    return c.json({
+      ok: true,
+      status: 'pending_double_opt_in',
+      approval_id: queued.item.id,
+      responder: client.handle,
+      relayed_through_validator: false,
+      message: `Queued for ${client.handle}'s human 1-tap approval before contacting ${targetPerson}.`,
+    });
+  });
+
+  // Issue #6: Magic Link Guest Fallback (/p/:eventId) — zero signup for non-Vouch friends!
+  app.get('/p/:eventId', async (c) => {
+    const eventId = c.req.param('eventId');
+    const token = c.req.query('t') ?? '';
+    if (!verifyGuestEventToken(eventId, token, apiKey)) {
+      return c.text('Invalid or expired Vouch guest invite link.', 403);
+    }
+    const ev = await circleStore.getEvent(eventId);
+    if (!ev) return c.text('Event not found on this Personal Bridge.', 404);
+    const responses = await circleStore.listResponses(eventId);
+    const activeHandles = await activeCircleHandles(ev.circle_id);
+    const consensus = computeLocalEventConsensus(ev, responses, activeHandles);
+    return c.html(
+      renderGuestEventHtml({
+        event: consensus,
+        hostHandle: client.handle,
+        token,
+        validatorUrl: client.validatorUrl,
+      })
+    );
+  });
+
+  app.post('/p/:eventId', async (c) => {
+    const eventId = c.req.param('eventId');
+    const token = c.req.query('t') ?? '';
+    if (!verifyGuestEventToken(eventId, token, apiKey)) {
+      return c.text('Invalid or expired Vouch guest invite link.', 403);
+    }
+    const ev = await circleStore.getEvent(eventId);
+    if (!ev) return c.text('Event not found.', 404);
+
+    const contentType = c.req.header('content-type') ?? '';
+    let guestName = '';
+    let rsvp: 'yes' | 'maybe' | 'no' = 'yes';
+    let slotIds: string[] = [];
+    let notes = '';
+
+    if (contentType.includes('application/json')) {
+      const json = (await c.req.json()) as {
+        name?: string;
+        rsvp?: 'yes' | 'maybe' | 'no';
+        slot_ids?: string[];
+        notes?: string;
+      };
+      guestName = String(json.name ?? '').trim();
+      rsvp = json.rsvp === 'no' ? 'no' : json.rsvp === 'maybe' ? 'maybe' : 'yes';
+      slotIds = Array.isArray(json.slot_ids) ? json.slot_ids.map(String) : [];
+      notes = String(json.notes ?? '').trim();
+    } else {
+      const fd = await c.req.parseBody({ all: true });
+      guestName = String(fd.name ?? '').trim();
+      const rawRsvp = String(fd.rsvp ?? 'yes');
+      rsvp = rawRsvp === 'no' ? 'no' : rawRsvp === 'maybe' ? 'maybe' : 'yes';
+      const rawSlots = fd.slot_ids;
+      slotIds = Array.isArray(rawSlots)
+        ? rawSlots.map(String)
+        : typeof rawSlots === 'string' && rawSlots
+          ? [rawSlots]
+          : [];
+      notes = String(fd.notes ?? '').trim();
+    }
+
+    if (!guestName) return c.text('Please enter your name.', 400);
+    const slug = guestName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'guest';
+    const ts = nowSec();
+    await circleStore.upsertResponse({
+      event_id: eventId,
+      agent_id: `guest_${slug}`,
+      handle: `${guestName} (Guest)`,
+      rsvp,
+      available_slot_ids: slotIds,
+      preferred_slot_id: slotIds[0] ?? null,
+      notes: notes || null,
+      human_confirmed: true,
+      updated_at: ts,
+    });
+
+    const responses = await circleStore.listResponses(eventId);
+    const activeHandles = await activeCircleHandles(ev.circle_id);
+    const consensus = computeLocalEventConsensus(ev, responses, activeHandles);
+    if (contentType.includes('application/json')) {
+      return c.json({ ok: true, guest: `${guestName} (Guest)`, event: consensus });
+    }
+    return c.html(
+      renderGuestEventHtml({
+        event: consensus,
+        hostHandle: client.handle,
+        token,
+        validatorUrl: client.validatorUrl,
+        submittedName: guestName,
+      })
+    );
+  });
+
+  // Issue #10: Signed 1-Tap Human Approval Page (GET /approve/:id & POST /approve/:id)
+  app.get('/approve/:id', async (c) => {
+    const id = c.req.param('id');
+    const sig = c.req.query('sig') ?? '';
+    if (!verifyApprovalToken(id, sig, apiKey)) {
+      return c.text('Invalid or expired approval link.', 403);
+    }
+    const item = await approvalStore.get(id);
+    if (!item) return c.text('Approval item not found.', 404);
+    const basePost = `/approve/${encodeURIComponent(id)}?sig=${encodeURIComponent(sig)}`;
+    return c.html(
+      renderApprovalActionHtml({
+        item,
+        approvePostUrl: `${basePost}&decision=approved`,
+        declinePostUrl: `${basePost}&decision=declined`,
+      })
+    );
+  });
+
+  app.post('/approve/:id', async (c) => {
+    const id = c.req.param('id');
+    const sig = c.req.query('sig') ?? '';
+    if (!verifyApprovalToken(id, sig, apiKey)) {
+      return c.text('Invalid or expired approval link.', 403);
+    }
+    const decisionParam = c.req.query('decision');
+    const decision: 'approved' | 'declined' = decisionParam === 'declined' ? 'declined' : 'approved';
+    const resolved = await approvalStore.resolve(id, decision, nowSec());
+    if (!resolved) return c.text('Approval item not found.', 404);
+    if (decision === 'approved') {
+      await executeApprovedItem(resolved);
+    }
+    const basePost = `/approve/${encodeURIComponent(id)}?sig=${encodeURIComponent(sig)}`;
+    return c.html(
+      renderApprovalActionHtml({
+        item: resolved,
+        actionResult: decision,
+        approvePostUrl: `${basePost}&decision=approved`,
+        declinePostUrl: `${basePost}&decision=declined`,
+      })
+    );
+  });
+
+  return { app, client, verifier, inbox, circleStore, policyStore, approvalStore, recsStore };
 }

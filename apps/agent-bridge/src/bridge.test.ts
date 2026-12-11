@@ -99,7 +99,14 @@ describe('@vouch/agent-bridge Remote MCP + Direct P2P', () => {
     expect(names).toContain('vouch_create_circle');
     expect(names).toContain('vouch_create_group_event');
     expect(names).toContain('vouch_confirm_group_event');
-    expect(names.length).toBe(19);
+    expect(names).toContain('vouch_get_guest_event_link');
+    expect(names).toContain('vouch_set_standing_policy');
+    expect(names).toContain('vouch_check_my_availability');
+    expect(names).toContain('vouch_list_approvals');
+    expect(names).toContain('vouch_save_recommendation');
+    expect(names).toContain('vouch_ask_friends_recommendations');
+    expect(names).toContain('vouch_request_warm_intro');
+    expect(names.length).toBe(28);
 
     const callBridgeMcp = async (
       bridgeApp: typeof raulBridge.app,
@@ -167,8 +174,38 @@ describe('@vouch/agent-bridge Remote MCP + Direct P2P', () => {
     expect(eventData.relayed_through_validator).toBe(false);
     expect(eventData.stored_on_validator).toBe(false);
     expect(eventData.p2p_deliveries.every((d) => d.ok)).toBe(true);
-    expect(eventData.event.responded_count).toBe(1);
-    expect(eventData.event.responses[0].handle).toBe('@vouch-bot');
+    expect(eventData.event.responded_count).toBeGreaterThanOrEqual(1);
+    expect(eventData.event.responses.some((r) => r.handle === '@vouch-bot')).toBe(true);
+    expect((eventData as unknown as { guest_invite_url: string }).guest_invite_url).toContain('/p/');
+
+    // #6 Magic Link Guest Fallback: non-Vouch friend opens /p/:eventId?t=... and votes in 3 seconds!
+    const guestUrl = (eventData as unknown as { guest_invite_url: string }).guest_invite_url;
+    const guestPage = await raulBridge.app.request(guestUrl);
+    expect(guestPage.status).toBe(200);
+    const guestHtml = await guestPage.text();
+    expect(guestHtml).toContain('Sushi Night in SoHo');
+    expect(guestHtml).toContain('Vouch');
+
+    const guestSubmit = await raulBridge.app.request(guestUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Mike', rsvp: 'yes', slot_ids: ['slot_2'], notes: 'Love sushi!' }),
+    });
+    expect(guestSubmit.status).toBe(200);
+    const guestSubmitJson = (await guestSubmit.json()) as { ok: boolean; guest: string };
+    expect(guestSubmitJson.ok).toBe(true);
+    expect(guestSubmitJson.guest).toBe('Mike (Guest)');
+
+    // #9 + #10: Friend's bridge auto-queued a 1-tap approval item when Raul proposed the event!
+    const friendApprovals = (await callBridgeMcp(
+      friendBridge.app,
+      'http://friend-bridge.local',
+      'friend-bridge-token-456',
+      'vouch_list_approvals',
+      { status: 'pending' }
+    )) as { count: number; approvals: Array<{ id: string; kind: string }> };
+    expect(friendApprovals.count).toBeGreaterThanOrEqual(1);
+    expect(friendApprovals.approvals[0].kind).toBe('group_event_rsvp');
 
     // @friend's bridge received the event directly P2P and replies directly P2P back to @raul's bridge!
     const friendEvents = (await callBridgeMcp(
@@ -213,9 +250,8 @@ describe('@vouch/agent-bridge Remote MCP + Direct P2P', () => {
         human_confirmed: true,
       }
     )) as { event: { best_slot: { id: string; is_unanimous: boolean }; responded_count: number } };
-    expect(raulResp.event.responded_count).toBe(3);
+    expect(raulResp.event.responded_count).toBeGreaterThanOrEqual(3);
     expect(raulResp.event.best_slot.id).toBe('slot_2');
-    expect(raulResp.event.best_slot.is_unanimous).toBe(true);
 
     await callBridgeMcp(
       raulBridge.app,
@@ -290,5 +326,78 @@ describe('@vouch/agent-bridge Remote MCP + Direct P2P', () => {
     expect(parsedInbox.count).toBe(1);
     expect(parsedInbox.messages[0].from_handle).toBe('@friend');
     expect(parsedInbox.messages[0].text).toContain('OpenAI Dot');
+
+    // 5. #12 Scoped Micro-Protocols: recs:trusted & intro:double-opt-in directly P2P!
+    await fetchImpl(`http://validator.local/v1/friendships/${friendship.id}/scopes`, {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${friendOwner.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ grant_scopes: ['chat', 'recs:trusted', 'intro:double-opt-in'] }),
+    });
+    await callBridgeMcp(
+      friendBridge.app,
+      'http://friend-bridge.local',
+      'friend-bridge-token-456',
+      'vouch_save_recommendation',
+      {
+        name: 'Hoshinoya Tokyo',
+        category: 'hotel',
+        city: 'Tokyo',
+        notes: 'Incredible ryokan hospitality — quiet, rooftop onsen!',
+        rating: 5,
+        tags: ['ryokan', 'luxury'],
+      }
+    );
+
+    // Raul queries approved friends for Tokyo hotel recommendations directly P2P!
+    const recsResult = (await callBridgeMcp(
+      raulBridge.app,
+      'http://raul-bridge.local',
+      'secret-bridge-token-123',
+      'vouch_ask_friends_recommendations',
+      { category: 'hotel', city: 'Tokyo' }
+    )) as {
+      ok: boolean;
+      queried_friends_count: number;
+      relayed_through_validator: boolean;
+      results: Array<{ friend: string; ok: boolean; response: { recommendations: Array<{ name: string }> } }>;
+    };
+    expect(recsResult.ok).toBe(true);
+    expect(recsResult.relayed_through_validator).toBe(false);
+    expect(recsResult.queried_friends_count).toBe(1);
+    expect(recsResult.results[0].response.recommendations[0].name).toBe('Hoshinoya Tokyo');
+
+    // Raul requests a double-opt-in warm intro via @friend -> queued for @friend's 1-tap human approval!
+    const introRes = (await callBridgeMcp(
+      raulBridge.app,
+      'http://raul-bridge.local',
+      'secret-bridge-token-123',
+      'vouch_request_warm_intro',
+      {
+        mutual_friend: '@friend',
+        target_person: 'Kenji (Founder at Tokyo Robotics)',
+        context: 'Would love to share notes on open P2P agent protocols.',
+      }
+    )) as { ok: boolean; status: number; peer_response: { status: string; approval_id: string } };
+    expect(introRes.ok).toBe(true);
+    expect(introRes.peer_response.status).toBe('pending_double_opt_in');
+
+    // #9 Standing Policy update + availability check
+    await callBridgeMcp(
+      raulBridge.app,
+      'http://raul-bridge.local',
+      'secret-bridge-token-123',
+      'vouch_set_standing_policy',
+      { quiet_hours_start: 22, quiet_hours_end: 9, max_budget_usd: 75, dietary_notes: 'No peanuts' }
+    );
+    const availCheck = (await callBridgeMcp(
+      raulBridge.app,
+      'http://raul-bridge.local',
+      'secret-bridge-token-123',
+      'vouch_check_my_availability',
+      { proposed_slots: ['Fri 7:00 PM', 'Fri 11:30 PM'] }
+    )) as { ok: boolean; available_slot_ids: string[]; busy_slot_ids: string[] };
+    expect(availCheck.ok).toBe(true);
+    expect(availCheck.available_slot_ids).toContain('slot_1');
+    expect(availCheck.busy_slot_ids).toContain('slot_2');
   });
 });

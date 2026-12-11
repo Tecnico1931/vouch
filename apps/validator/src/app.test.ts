@@ -1,5 +1,7 @@
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  STANDARD_SCOPES,
   VOUCH_HEADERS,
   computeRevocationHash,
   generateAgentKeyPair,
@@ -545,5 +547,274 @@ describe('@vouch/validator control plane', () => {
     } finally {
       rlCtx.close();
     }
+  });
+
+  it('implements #12 new standard scopes and #13 Bluesky-style DNS TXT verified domain handles', async () => {
+    expect(STANDARD_SCOPES).toContain('recs:trusted');
+    expect(STANDARD_SCOPES).toContain('intro:double-opt-in');
+
+    const dnsRecords = new Map<string, string[]>();
+    ctx = await createValidatorApp({
+      dbPath: ':memory:',
+      issuer: 'http://localhost:4000',
+      dnsTxtResolver: async (hostname) => dnsRecords.get(hostname) ?? [],
+    });
+    const { app } = ctx;
+
+    const regOwner = await app.request('http://localhost:4000/v1/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'raul_dns', password: 'secret', display_name: 'Raul' }),
+    });
+    expect(regOwner.status).toBe(201);
+    const owner = (await regOwner.json()) as { token: string };
+
+    const agentRes = await app.request('http://localhost:4000/v1/owner/agents/instant', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${owner.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ handle: '@raul_bot', display_name: 'Raul Bot' }),
+    });
+    expect(agentRes.status).toBe(201);
+    const created = (await agentRes.json()) as {
+      agent: { agent_id: string; verified_domain: string | null };
+      mcp_token: string;
+    };
+    expect(created.agent.verified_domain).toBeNull();
+
+    // Missing TXT record returns 400 with helpful instructions
+    const missingRes = await app.request(
+      `http://localhost:4000/v1/owner/agents/${created.agent.agent_id}/verify-domain`,
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${owner.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ domain: 'raul.bot' }),
+      }
+    );
+    expect(missingRes.status).toBe(400);
+    const missingJson = (await missingRes.json()) as {
+      ok: boolean;
+      error: string;
+      txt_host: string;
+      expected_record: string;
+      found_records: string[];
+    };
+    expect(missingJson.ok).toBe(false);
+    expect(missingJson.txt_host).toBe('_vouch.raul.bot');
+    expect(missingJson.expected_record).toBe(`vouch-agent=${created.agent.agent_id}`);
+    expect(missingJson.found_records).toEqual([]);
+
+    // Add matching DNS TXT record -> verification succeeds
+    dnsRecords.set('_vouch.raul.bot', [`vouch-agent=${created.agent.agent_id}`]);
+    const okRes = await app.request(
+      `http://localhost:4000/v1/owner/agents/${created.agent.agent_id}/verify-domain`,
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${owner.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ domain: 'Raul.Bot' }),
+      }
+    );
+    expect(okRes.status).toBe(200);
+    const okJson = (await okRes.json()) as {
+      ok: boolean;
+      verified_domain: string;
+      txt_host: string;
+      expected_record: string;
+    };
+    expect(okJson.ok).toBe(true);
+    expect(okJson.verified_domain).toBe('raul.bot');
+    expect(okJson.txt_host).toBe('_vouch.raul.bot');
+
+    // Public lookup exposes verified_domain
+    const lookupRes = await app.request('http://localhost:4000/v1/agents/lookup?handle=@raul_bot');
+    expect(lookupRes.status).toBe(200);
+    const lookupJson = (await lookupRes.json()) as { agent: { verified_domain: string | null } };
+    expect(lookupJson.agent.verified_domain).toBe('raul.bot');
+
+    // MCP vouch_whoami exposes verified_domain
+    const mcpRes = await app.request('http://localhost:4000/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${created.mcp_token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'vouch_whoami', arguments: {} } }),
+    });
+    expect(mcpRes.status).toBe(200);
+    const whoami = JSON.parse(
+      ((await mcpRes.json()) as { result: { content: Array<{ text: string }> } }).result.content[0].text
+    ) as { verified_domain: string | null };
+    expect(whoami.verified_domain).toBe('raul.bot');
+  });
+
+  it('implements #11 WebAuthn Passkeys registration, ES256 assertion sign-in, listing, and deletion', async () => {
+    ctx = await createValidatorApp({ dbPath: ':memory:', issuer: 'http://localhost:4000' });
+    const { app } = ctx;
+
+    // 1. Register owner
+    const regRes = await app.request('http://localhost:4000/v1/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'passkey_user', password: 'secret', display_name: 'Passkey User' }),
+    });
+    expect(regRes.status).toBe(201);
+    const { owner, token: initialToken } = (await regRes.json()) as {
+      owner: { id: string; username: string };
+      token: string;
+    };
+
+    // 2. Request passkey registration options
+    const regOptsRes = await app.request('http://localhost:4000/v1/auth/passkey/register-options', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${initialToken}` },
+    });
+    expect(regOptsRes.status).toBe(200);
+    const regOpts = (await regOptsRes.json()) as {
+      challenge: string;
+      rp: { name: string; id: string };
+      user: { id: string; name: string; displayName: string };
+      pubKeyCredParams: Array<{ type: string; alg: number }>;
+      excludeCredentials: unknown[];
+    };
+    expect(regOpts.rp.id).toBe('localhost');
+    expect(regOpts.user.name).toBe('passkey_user');
+    expect(regOpts.pubKeyCredParams.map((p) => p.alg)).toEqual([-7, -8]);
+
+    // 3. Generate real P-256 (ES256, alg -7) keypair and register passkey
+    const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+    const publicKeySpkiB64 = (publicKey.export({ format: 'der', type: 'spki' }) as Buffer).toString('base64');
+    const credentialId = 'cred_es256_macbook_touchid_01';
+
+    const regClientData = Buffer.from(
+      JSON.stringify({
+        type: 'webauthn.create',
+        challenge: regOpts.challenge,
+        origin: 'http://localhost:4000',
+      })
+    ).toString('base64url');
+
+    const regVerifyRes = await app.request('http://localhost:4000/v1/auth/passkey/register-verify', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${initialToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        credential_id: credentialId,
+        public_key_spki_b64: publicKeySpkiB64,
+        algorithm: -7,
+        client_data_json_b64: regClientData,
+        label: 'MacBook Touch ID',
+        transports: ['internal'],
+      }),
+    });
+    expect(regVerifyRes.status).toBe(201);
+    const regVerifyJson = (await regVerifyRes.json()) as {
+      ok: boolean;
+      passkey: { credential_id: string; label: string; algorithm: number; counter: number };
+    };
+    expect(regVerifyJson.ok).toBe(true);
+    expect(regVerifyJson.passkey.credential_id).toBe(credentialId);
+    expect(regVerifyJson.passkey.label).toBe('MacBook Touch ID');
+
+    // 4. List owner passkeys
+    const listRes = await app.request('http://localhost:4000/v1/owner/passkeys', {
+      headers: { authorization: `Bearer ${initialToken}` },
+    });
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as { passkeys: Array<{ credential_id: string }> };
+    expect(listJson.passkeys).toHaveLength(1);
+    expect(listJson.passkeys[0].credential_id).toBe(credentialId);
+
+    // 5. Request passkey login options (public)
+    const loginOptsRes = await app.request('http://localhost:4000/v1/auth/passkey/login-options', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'passkey_user' }),
+    });
+    expect(loginOptsRes.status).toBe(200);
+    const loginOpts = (await loginOptsRes.json()) as {
+      challenge: string;
+      rpId: string;
+      allowCredentials: Array<{ type: string; id: string; transports: string[] }>;
+    };
+    expect(loginOpts.rpId).toBe('localhost');
+    expect(loginOpts.allowCredentials).toHaveLength(1);
+    expect(loginOpts.allowCredentials[0].id).toBe(credentialId);
+
+    // 6. Produce a real WebAuthn ES256 assertion signature (rpIdHash + flags + signCount || sha256(clientDataJSON))
+    const rpIdHash = createHash('sha256').update('localhost').digest();
+    const flags = Buffer.from([0x05]); // UP + UV
+    const signCountBuf = Buffer.alloc(4);
+    signCountBuf.writeUInt32BE(7, 0);
+    const authData = Buffer.concat([rpIdHash, flags, signCountBuf]);
+
+    const loginClientDataBytes = Buffer.from(
+      JSON.stringify({
+        type: 'webauthn.get',
+        challenge: loginOpts.challenge,
+        origin: 'http://localhost:5173', // Same hostname (localhost), different port
+      })
+    );
+    const clientDataHash = createHash('sha256').update(loginClientDataBytes).digest();
+    const signedData = Buffer.concat([authData, clientDataHash]);
+    const signature = sign('sha256', signedData, { key: privateKey, dsaEncoding: 'der' });
+
+    const loginVerifyRes = await app.request('http://localhost:4000/v1/auth/passkey/login-verify', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        credential_id: credentialId,
+        authenticator_data_b64: authData.toString('base64url'),
+        client_data_json_b64: loginClientDataBytes.toString('base64url'),
+        signature_b64: signature.toString('base64url'),
+      }),
+    });
+    expect(loginVerifyRes.status).toBe(200);
+    const loginVerifyJson = (await loginVerifyRes.json()) as {
+      owner: { id: string; username: string };
+      token: string;
+    };
+    expect(loginVerifyJson.owner.id).toBe(owner.id);
+    expect(loginVerifyJson.token).toMatch(/^vch_own_/);
+    expect(loginVerifyJson.token).not.toBe(initialToken);
+
+    // Replaying the same login assertion must fail (single-use challenge)
+    const replayRes = await app.request('http://localhost:4000/v1/auth/passkey/login-verify', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        credential_id: credentialId,
+        authenticator_data_b64: authData.toString('base64url'),
+        client_data_json_b64: loginClientDataBytes.toString('base64url'),
+        signature_b64: signature.toString('base64url'),
+      }),
+    });
+    expect(replayRes.status).toBe(401);
+
+    // New Bearer token works on /v1/owner/dashboard and counter was updated to 7
+    const dashRes = await app.request('http://localhost:4000/v1/owner/dashboard', {
+      headers: { authorization: `Bearer ${loginVerifyJson.token}` },
+    });
+    expect(dashRes.status).toBe(200);
+
+    const listAfter = (await (
+      await app.request('http://localhost:4000/v1/owner/passkeys', {
+        headers: { authorization: `Bearer ${loginVerifyJson.token}` },
+      })
+    ).json()) as { passkeys: Array<{ counter: number; last_used_at: number | null }> };
+    expect(listAfter.passkeys[0].counter).toBe(7);
+    expect(listAfter.passkeys[0].last_used_at).toBeTypeOf('number');
+
+    // 7. Delete passkey
+    const delRes = await app.request(`http://localhost:4000/v1/owner/passkeys/${credentialId}`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${loginVerifyJson.token}` },
+    });
+    expect(delRes.status).toBe(200);
+
+    const listEmpty = (await (
+      await app.request('http://localhost:4000/v1/owner/passkeys', {
+        headers: { authorization: `Bearer ${loginVerifyJson.token}` },
+      })
+    ).json()) as { passkeys: unknown[] };
+    expect(listEmpty.passkeys).toHaveLength(0);
   });
 });

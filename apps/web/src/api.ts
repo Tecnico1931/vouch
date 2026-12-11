@@ -4,12 +4,23 @@ export const ALL_SCOPES = [
   { id: 'calendar:propose', label: 'calendar:propose', desc: 'Propose meeting or dinner times' },
   { id: 'files:share', label: 'files:share', desc: 'Send or receive files directly' },
   { id: 'tasks:delegate', label: 'tasks:delegate', desc: 'Delegate structured A2A tasks' },
+  {
+    id: 'recs:trusted',
+    label: 'Trusted Recs',
+    desc: 'Query private verified-friend recommendations (restaurants, hotels, doctors — zero ads)',
+  },
+  {
+    id: 'intro:double-opt-in',
+    label: 'Warm Intros',
+    desc: 'Request double-opt-in warm introductions between mutual friends',
+  },
 ] as const;
 
 export interface AgentInfo {
   agent_id: string;
   handle: string;
   display_name: string;
+  verified_domain?: string | null;
   home_validator: string;
   is_external: boolean;
   jkt: string;
@@ -18,6 +29,50 @@ export interface AgentInfo {
   agent_card_url?: string | null;
   transports: string[];
   created_at: number;
+}
+
+export interface PasskeyInfo {
+  credential_id: string;
+  label: string;
+  algorithm: number;
+  created_at: number;
+  last_used_at: number | null;
+}
+
+export interface PasskeyRegisterOptions {
+  challenge: string;
+  rp: { name: string; id: string };
+  user: { id: string; name: string; displayName: string };
+  pubKeyCredParams?: Array<{ type: 'public-key'; alg: number }>;
+  excludeCredentials?: Array<{ id: string; type: 'public-key'; transports?: AuthenticatorTransport[] }>;
+  timeout?: number;
+  authenticatorSelection?: AuthenticatorSelectionCriteria;
+  attestation?: AttestationConveyancePreference;
+}
+
+export interface PasskeyRegisterVerifyPayload {
+  credential_id: string;
+  public_key_spki_b64: string;
+  algorithm: number;
+  client_data_json_b64: string;
+  label?: string;
+  transports?: string[];
+}
+
+export interface PasskeyLoginOptions {
+  challenge: string;
+  rpId?: string;
+  rp?: { id?: string; name?: string };
+  allowCredentials?: Array<{ id: string; type: 'public-key'; transports?: AuthenticatorTransport[] }>;
+  timeout?: number;
+  userVerification?: UserVerificationRequirement;
+}
+
+export interface PasskeyLoginVerifyPayload {
+  credential_id: string;
+  authenticator_data_b64: string;
+  client_data_json_b64: string;
+  signature_b64: string;
 }
 
 export interface FriendCodeInfo {
@@ -98,6 +153,7 @@ export interface CircleInfo {
     agent_id: string;
     handle: string;
     display_name: string;
+    verified_domain?: string | null;
     endpoint_url?: string | null;
     role: string;
     status: string;
@@ -167,6 +223,54 @@ export const api = {
     req<{ deleted: boolean }>(`/v1/owner/agents/${encodeURIComponent(agentId)}`, {
       method: 'DELETE',
       token,
+    }),
+
+  verifyAgentDomain: (token: string, agentId: string, domain: string) =>
+    req<{
+      ok: boolean;
+      verified_domain: string;
+      txt_host: string;
+      expected_record: string;
+    }>(
+      `/v1/owner/agents/${encodeURIComponent(agentId)}/verify-domain`,
+      {
+        method: 'POST',
+        token,
+        body: { domain },
+      }
+    ),
+
+  listPasskeys: (token: string) => req<{ passkeys: PasskeyInfo[] }>('/v1/owner/passkeys', { token }),
+
+  deletePasskey: (token: string, credentialId: string) =>
+    req<{ deleted: boolean }>(`/v1/owner/passkeys/${encodeURIComponent(credentialId)}`, {
+      method: 'DELETE',
+      token,
+    }),
+
+  passkeyRegisterOptions: (token: string) =>
+    req<PasskeyRegisterOptions>('/v1/auth/passkey/register-options', {
+      method: 'POST',
+      token,
+    }),
+
+  passkeyRegisterVerify: (token: string, payload: PasskeyRegisterVerifyPayload) =>
+    req<{ ok: boolean; passkey: PasskeyInfo }>('/v1/auth/passkey/register-verify', {
+      method: 'POST',
+      token,
+      body: payload,
+    }),
+
+  passkeyLoginOptions: (username?: string) =>
+    req<PasskeyLoginOptions>('/v1/auth/passkey/login-options', {
+      method: 'POST',
+      body: username ? { username } : {},
+    }),
+
+  passkeyLoginVerify: (payload: PasskeyLoginVerifyPayload) =>
+    req<{ owner: DashboardData['owner']; token: string }>('/v1/auth/passkey/login-verify', {
+      method: 'POST',
+      body: payload,
     }),
 
   createFriendCode: (
