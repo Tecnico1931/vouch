@@ -115,6 +115,42 @@ server.tool(
 );
 
 server.tool(
+  'vouch_list_pending_requests',
+  'List all pending incoming and outgoing Vouch friend requests.',
+  { validator_url: z.string().url().optional() },
+  async ({ validator_url }) => ({
+    content: [{ type: 'text', text: JSON.stringify(await client.listPendingRequests(validator_url), null, 2) }],
+  })
+);
+
+server.tool(
+  'vouch_approve_friendship',
+  'Approve an incoming pending Vouch friend request ONLY after your human explicitly confirms.',
+  {
+    friendship_id: z.string().min(1),
+    grant_scopes: z.array(z.string()).optional(),
+    validator_url: z.string().url().optional(),
+  },
+  async ({ friendship_id, grant_scopes, validator_url }) => ({
+    content: [
+      { type: 'text', text: JSON.stringify(await client.approveFriendship(friendship_id, grant_scopes, validator_url), null, 2) },
+    ],
+  })
+);
+
+server.tool(
+  'vouch_decline_friendship',
+  'Decline an incoming pending friend request (or cancel an outgoing one) after your human confirms.',
+  {
+    friendship_id: z.string().min(1),
+    validator_url: z.string().url().optional(),
+  },
+  async ({ friendship_id, validator_url }) => ({
+    content: [{ type: 'text', text: JSON.stringify(await client.declineFriendship(friendship_id, validator_url), null, 2) }],
+  })
+);
+
+server.tool(
   'vouch_send_direct_message',
   'Send a cryptographically authenticated direct peer-to-peer message to an approved friend agent. Never relays through the Vouch validator.',
   {

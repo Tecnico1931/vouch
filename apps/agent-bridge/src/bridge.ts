@@ -215,6 +215,48 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
     );
 
     mcp.tool(
+      'vouch_list_pending_requests',
+      'List all pending incoming and outgoing Vouch friend requests so you can tell your human who is waiting for approval.',
+      {
+        validator_url: z.string().url().optional().describe('Optional federated validator URL'),
+      },
+      async ({ validator_url }) => {
+        const res = await client.listPendingRequests(validator_url);
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+      }
+    );
+
+    mcp.tool(
+      'vouch_approve_friendship',
+      'Approve an incoming pending Vouch friend request. IMPORTANT: ONLY call this after your human explicitly confirms in chat that they want to allow this friend and these scopes.',
+      {
+        friendship_id: z.string().min(1).describe('Pending friendship_id from vouch_list_pending_requests'),
+        grant_scopes: z
+          .array(z.string())
+          .optional()
+          .describe('Scopes to grant this friend (e.g. ["chat", "calendar:availability"]). Defaults to requested scopes.'),
+        validator_url: z.string().url().optional(),
+      },
+      async ({ friendship_id, grant_scopes, validator_url }) => {
+        const res = await client.approveFriendship(friendship_id, grant_scopes, validator_url);
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+      }
+    );
+
+    mcp.tool(
+      'vouch_decline_friendship',
+      'Decline an incoming pending friend request (or cancel an outgoing one). Only call after your human confirms.',
+      {
+        friendship_id: z.string().min(1),
+        validator_url: z.string().url().optional(),
+      },
+      async ({ friendship_id, validator_url }) => {
+        const res = await client.declineFriendship(friendship_id, validator_url);
+        return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+      }
+    );
+
+    mcp.tool(
       'vouch_send_direct_message',
       'Send a cryptographically authenticated direct peer-to-peer message straight to a friend agent. Zero message bytes pass through the Vouch Validator.',
       {

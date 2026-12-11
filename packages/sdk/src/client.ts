@@ -361,6 +361,44 @@ export class VouchAgentClient {
     });
   }
 
+  async listPendingRequests(validatorUrl = this.validatorUrl) {
+    return this.validatorRequest<{
+      agent_id: string;
+      handle: string;
+      incoming_count: number;
+      outgoing_count: number;
+      incoming: Array<Record<string, unknown>>;
+      outgoing: Array<Record<string, unknown>>;
+    }>(validatorUrl, `/v1/agents/${encodeURIComponent(this.agentId)}/friendships/pending`, {
+      method: 'GET',
+    });
+  }
+
+  async approveFriendship(friendshipId: string, grantScopes?: string[], validatorUrl = this.validatorUrl) {
+    return this.validatorRequest<{
+      ok: boolean;
+      friendship_id: string;
+      status: string;
+      peer_handle: string;
+      granted_to_peer: string[];
+    }>(
+      validatorUrl,
+      `/v1/agents/${encodeURIComponent(this.agentId)}/friendships/${encodeURIComponent(friendshipId)}/approve`,
+      {
+        method: 'POST',
+        body: grantScopes?.length ? { grant_scopes: grantScopes } : {},
+      }
+    );
+  }
+
+  async declineFriendship(friendshipId: string, validatorUrl = this.validatorUrl) {
+    return this.validatorRequest<{ ok: boolean; friendship_id: string; status: string }>(
+      validatorUrl,
+      `/v1/agents/${encodeURIComponent(this.agentId)}/friendships/${encodeURIComponent(friendshipId)}/reject`,
+      { method: 'POST', body: {} }
+    );
+  }
+
   async getFriendshipCredential(
     peerHandleOrId: string,
     opts?: { validatorUrl?: string; forceRefresh?: boolean }

@@ -1808,6 +1808,110 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
     return c.json({ agent_id: auth.agent.id, handle: auth.agent.handle, friends });
   });
 
+  async function listPendingFriendshipsForAgent(agentId: string) {
+    const all = await store.listFriendshipsForAgentIds([agentId]);
+    const pending = all.filter((f) => f.status === 'pending');
+    const incoming: Array<Record<string, unknown>> = [];
+    const outgoing: Array<Record<string, unknown>> = [];
+    for (const f of pending) {
+      const iAmRecipient = f.agent_b_id === agentId;
+      const peerId = iAmRecipient ? f.agent_a_id : f.agent_b_id;
+      const peer = await store.getAgentById(peerId);
+      const item = {
+        friendship_id: f.id,
+        status: f.status,
+        peer_agent_id: peerId,
+        peer_handle: peer?.handle ?? peerId,
+        peer_display_name: peer?.display_name ?? peerId,
+        requested_scopes: parseJson<string[]>(f.requested_scopes_json),
+        offered_scopes: parseJson<string[]>(f.scopes_a_to_b_json),
+        intro_note: f.intro_note,
+        can_approve: iAmRecipient,
+        created_at: f.created_at,
+      };
+      if (iAmRecipient) incoming.push(item);
+      else outgoing.push(item);
+    }
+    return { incoming, outgoing };
+  }
+
+  app.get('/v1/agents/:id/friendships/pending', async (c) => {
+    const auth = await authenticateAgentRequest(c.req.raw, '');
+    if (!auth.ok) return c.json({ error: auth.error }, auth.status);
+    if (auth.agent.id !== c.req.param('id')) {
+      return c.json({ error: 'Agent can only list its own pending requests' }, 403);
+    }
+    const { incoming, outgoing } = await listPendingFriendshipsForAgent(auth.agent.id);
+    return c.json({
+      agent_id: auth.agent.id,
+      handle: auth.agent.handle,
+      incoming_count: incoming.length,
+      outgoing_count: outgoing.length,
+      incoming,
+      outgoing,
+    });
+  });
+
+  app.post('/v1/agents/:id/friendships/:friendshipId/approve', async (c) => {
+    const rawBody = await c.req.text();
+    const auth = await authenticateAgentRequest(c.req.raw, rawBody);
+    if (!auth.ok) return c.json({ error: auth.error }, auth.status);
+    if (auth.agent.id !== c.req.param('id')) return c.json({ error: 'Forbidden' }, 403);
+
+    const friendship = await store.getFriendshipById(c.req.param('friendshipId'));
+    if (!friendship) return c.json({ error: 'Friendship request not found' }, 404);
+    if (friendship.status !== 'pending') {
+      return c.json({ error: `Cannot approve friendship in status "${friendship.status}"` }, 409);
+    }
+    if (friendship.agent_b_id !== auth.agent.id) {
+      return c.json({ error: 'Only the recipient agent can approve this incoming friend request' }, 403);
+    }
+
+    try {
+      const parsed = ApproveFriendshipSchema.parse(JSON.parse(rawBody || '{}'));
+      const scopes =
+        parsed.grant_scopes.length > 0
+          ? parsed.grant_scopes
+          : parseJson<string[]>(friendship.requested_scopes_json);
+      await store.approveFriendship(friendship.id, JSON.stringify(scopes), nowSec());
+      await logAudit('friendship_allowed', auth.agent.id, friendship.id, {
+        granted_scopes: scopes,
+        via: 'agent_mcp',
+      });
+      const peer = await store.getAgentById(friendship.agent_a_id);
+      return c.json({
+        ok: true,
+        friendship_id: friendship.id,
+        status: 'active',
+        peer_handle: peer?.handle ?? friendship.agent_a_id,
+        granted_to_peer: scopes,
+      });
+    } catch (err) {
+      if (err instanceof z.ZodError) return c.json({ error: err.issues[0]?.message ?? 'Invalid scopes' }, 400);
+      return c.json({ error: 'Approval failed' }, 400);
+    }
+  });
+
+  app.post('/v1/agents/:id/friendships/:friendshipId/reject', async (c) => {
+    const rawBody = await c.req.text();
+    const auth = await authenticateAgentRequest(c.req.raw, rawBody);
+    if (!auth.ok) return c.json({ error: auth.error }, auth.status);
+    if (auth.agent.id !== c.req.param('id')) return c.json({ error: 'Forbidden' }, 403);
+
+    const friendship = await store.getFriendshipById(c.req.param('friendshipId'));
+    if (!friendship) return c.json({ error: 'Friendship request not found' }, 404);
+    if (friendship.status !== 'pending') {
+      return c.json({ error: `Cannot decline friendship in status "${friendship.status}"` }, 409);
+    }
+    if (friendship.agent_b_id !== auth.agent.id && friendship.agent_a_id !== auth.agent.id) {
+      return c.json({ error: 'Forbidden' }, 403);
+    }
+
+    await store.rejectFriendship(friendship.id, nowSec());
+    await logAudit('friendship_declined', auth.agent.id, friendship.id, { via: 'agent_mcp' });
+    return c.json({ ok: true, friendship_id: friendship.id, status: 'rejected' });
+  });
+
   // Agent Keypair-Authenticated Friend Circles & Group Event Planning Routes (Personal Bridge + Local MCP)
   app.get('/v1/agents/:id/circles', async (c) => {
     const auth = await authenticateAgentRequest(c.req.raw, '');
@@ -2501,6 +2605,113 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
               ),
             },
           ],
+        };
+      }
+    );
+
+    mcp.tool(
+      'vouch_list_pending_requests',
+      'List all pending incoming and outgoing Vouch friend requests so you can tell your human who is waiting for approval.',
+      {},
+      async () => {
+        const { incoming, outgoing } = await listPendingFriendshipsForAgent(selfAgent.id);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  agent: selfAgent.handle,
+                  incoming_count: incoming.length,
+                  outgoing_count: outgoing.length,
+                  incoming,
+                  outgoing,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+    );
+
+    mcp.tool(
+      'vouch_approve_friendship',
+      'Approve an incoming pending Vouch friend request. IMPORTANT: ONLY call this after your human explicitly confirms in chat that they want to allow this friend and these scopes.',
+      {
+        friendship_id: z.string().min(1).describe('Pending friendship_id from vouch_list_pending_requests'),
+        grant_scopes: z
+          .array(z.string())
+          .optional()
+          .describe('Scopes to grant this friend (e.g. ["chat", "calendar:availability"]). Defaults to requested scopes.'),
+      },
+      async ({ friendship_id, grant_scopes }) => {
+        const friendship = await store.getFriendshipById(friendship_id);
+        if (!friendship) {
+          return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'Friendship request not found' }) }] };
+        }
+        if (friendship.status !== 'pending') {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ ok: false, error: `Cannot approve friendship in status "${friendship.status}"` }) }],
+          };
+        }
+        if (friendship.agent_b_id !== selfAgent.id) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'Only the recipient agent can approve this request' }) }],
+          };
+        }
+        const scopes =
+          grant_scopes && grant_scopes.length > 0
+            ? z.array(ScopeSchema).parse(grant_scopes)
+            : parseJson<string[]>(friendship.requested_scopes_json);
+        await store.approveFriendship(friendship.id, JSON.stringify(scopes), nowSec());
+        await logAudit('friendship_allowed', selfAgent.id, friendship.id, { granted_scopes: scopes, via: 'hosted_mcp' });
+        const peer = await store.getAgentById(friendship.agent_a_id);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  friendship_id: friendship.id,
+                  status: 'active',
+                  peer_handle: peer?.handle ?? friendship.agent_a_id,
+                  granted_to_peer: scopes,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+    );
+
+    mcp.tool(
+      'vouch_decline_friendship',
+      'Decline an incoming pending friend request (or cancel an outgoing one). Only call after your human confirms.',
+      {
+        friendship_id: z.string().min(1),
+      },
+      async ({ friendship_id }) => {
+        const friendship = await store.getFriendshipById(friendship_id);
+        if (!friendship) {
+          return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'Friendship request not found' }) }] };
+        }
+        if (friendship.status !== 'pending') {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ ok: false, error: `Cannot decline friendship in status "${friendship.status}"` }) }],
+          };
+        }
+        if (friendship.agent_b_id !== selfAgent.id && friendship.agent_a_id !== selfAgent.id) {
+          return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'Forbidden' }) }] };
+        }
+        await store.rejectFriendship(friendship.id, nowSec());
+        await logAudit('friendship_declined', selfAgent.id, friendship.id, { via: 'hosted_mcp' });
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, friendship_id: friendship.id, status: 'rejected' }, null, 2) }],
         };
       }
     );

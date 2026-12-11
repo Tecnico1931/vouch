@@ -93,10 +93,13 @@ describe('@vouch/agent-bridge Remote MCP + Direct P2P', () => {
     const names = listJson.result.tools.map((t) => t.name);
     expect(names).toContain('vouch_send_direct_message');
     expect(names).toContain('vouch_check_inbox');
+    expect(names).toContain('vouch_list_pending_requests');
+    expect(names).toContain('vouch_approve_friendship');
+    expect(names).toContain('vouch_decline_friendship');
     expect(names).toContain('vouch_create_circle');
     expect(names).toContain('vouch_create_group_event');
     expect(names).toContain('vouch_confirm_group_event');
-    expect(names.length).toBe(16);
+    expect(names.length).toBe(19);
 
     const callBridgeMcp = async (
       bridgeApp: typeof raulBridge.app,
@@ -231,16 +234,31 @@ describe('@vouch/agent-bridge Remote MCP + Direct P2P', () => {
     expect(friendAfterConfirm.events[0].status).toBe('confirmed');
     expect(friendAfterConfirm.events[0].confirmed_slot.label).toBe('Fri 8:00 PM');
 
-    // 3. Friend requests friendship, Raul approves, Friend sends DIRECT P2P message to Raul's bridge
+    // 3. Friend requests friendship -> Raul lists pending requests & approves via Remote MCP -> Friend sends DIRECT P2P message!
     const { friendship } = await friendClient.requestFriendship({
       targetHandle: '@raul',
       requestedScopes: ['chat'],
     });
-    await fetchImpl(`http://validator.local/v1/friendships/${friendship.id}/approve`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${raulOwner.token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ grant_scopes: ['chat'] }),
-    });
+    const pending = (await callBridgeMcp(
+      raulBridge.app,
+      'http://raul-bridge.local',
+      'secret-bridge-token-123',
+      'vouch_list_pending_requests',
+      {}
+    )) as { incoming_count: number; incoming: Array<{ friendship_id: string; peer_handle: string }> };
+    expect(pending.incoming_count).toBe(1);
+    expect(pending.incoming[0].friendship_id).toBe(friendship.id);
+    expect(pending.incoming[0].peer_handle).toBe('@friend');
+
+    const approved = (await callBridgeMcp(
+      raulBridge.app,
+      'http://raul-bridge.local',
+      'secret-bridge-token-123',
+      'vouch_approve_friendship',
+      { friendship_id: friendship.id, grant_scopes: ['chat'] }
+    )) as { ok: boolean; status: string };
+    expect(approved.ok).toBe(true);
+    expect(approved.status).toBe('active');
 
     const direct = await friendClient.sendDirect('@raul', {
       action: 'chat',
