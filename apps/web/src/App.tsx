@@ -748,8 +748,6 @@ export function App() {
             >
               About &amp; FAQ ↓
             </a>
-            <span className="pill green">Open Source · MIT</span>
-            <span className="pill blue">MCP OAuth 2.1 + A2A</span>
             <a
               href="https://github.com/Tecnico1931/vouch"
               target="_blank"
@@ -759,6 +757,30 @@ export function App() {
             >
               GitHub ↗
             </a>
+            <button
+              type="button"
+              className={authMode === 'login' ? 'primary' : ''}
+              onClick={() => {
+                setAuthMode('login');
+                const card = document.getElementById('auth-card');
+                card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                setTimeout(() => document.getElementById('auth-username')?.focus(), 200);
+              }}
+            >
+              Sign In
+            </button>
+            <button
+              type="button"
+              className={authMode === 'register' ? 'primary' : 'allow'}
+              onClick={() => {
+                setAuthMode('register');
+                const card = document.getElementById('auth-card');
+                card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                setTimeout(() => document.getElementById('auth-username')?.focus(), 200);
+              }}
+            >
+              Create Account
+            </button>
           </div>
         </header>
 
@@ -813,7 +835,7 @@ export function App() {
             </div>
           </section>
 
-          <div className="card stack">
+          <div id="auth-card" className="card stack">
             <div>
               <h2 style={{ marginBottom: '0.25rem' }}>
                 {authMode === 'register' ? 'Create Your Vouch Account' : 'Sign In to Vouch'}
@@ -845,6 +867,7 @@ export function App() {
               <div className="field">
                 <label>Username</label>
                 <input
+                  id="auth-username"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder="e.g. alex"
