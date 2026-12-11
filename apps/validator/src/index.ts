@@ -30,6 +30,7 @@ function getValidatorContext(requestUrl: string): Promise<ValidatorContext> {
       dbPath: process.env.DATABASE_URL ? undefined : '/tmp/vouch-validator.db',
       issuer: resolveIssuer(requestUrl),
       signingPrivateJwkJson: process.env.VOUCH_SIGNING_PRIVATE_JWK,
+      masterKey: process.env.VOUCH_MASTER_KEY,
     }).catch((err) => {
       cachedCtxPromise = null;
       throw err;

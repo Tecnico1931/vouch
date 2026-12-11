@@ -11,10 +11,15 @@ import type {
   AgentRow,
   AuditEventRow,
   BlindMailboxRow,
+  CircleMemberRow,
+  CircleMessageRow,
+  CircleRow,
   FederatedValidatorRow,
   FriendCodeRow,
   FriendshipRow,
   HostedMcpAgentRow,
+  OAuthClientRow,
+  OAuthCodeRow,
   OwnerRow,
   ValidatorSigningKey,
 } from './db.js';
@@ -90,6 +95,22 @@ export interface ValidatorStore {
   getHostedMcpAgentByTokenHash(tokenHash: string): Promise<HostedMcpAgentRow | undefined>;
   insertBlindMailbox(row: BlindMailboxRow): Promise<void>;
   pullBlindMailbox(recipientAgentId: string, nowSeconds: number): Promise<BlindMailboxRow[]>;
+
+  // MCP OAuth 2.1 (Sign in with Vouch)
+  insertOAuthClient(row: OAuthClientRow): Promise<void>;
+  getOAuthClient(clientId: string): Promise<OAuthClientRow | undefined>;
+  insertOAuthCode(row: OAuthCodeRow): Promise<void>;
+  consumeOAuthCode(code: string, nowSeconds: number): Promise<OAuthCodeRow | undefined>;
+
+  // Cross-Vendor Friend Circles
+  createCircle(row: CircleRow): Promise<void>;
+  getCircleById(circleId: string): Promise<CircleRow | undefined>;
+  upsertCircleMember(row: CircleMemberRow): Promise<void>;
+  getCircleMember(circleId: string, agentId: string): Promise<CircleMemberRow | undefined>;
+  listCircleMembers(circleId: string): Promise<CircleMemberRow[]>;
+  listCirclesForAgentIds(agentIds: string[]): Promise<CircleRow[]>;
+  insertCircleMessage(row: CircleMessageRow): Promise<void>;
+  listCircleMessages(circleId: string, limit: number): Promise<CircleMessageRow[]>;
 }
 
 // ============================================================================
@@ -233,6 +254,57 @@ export class SqliteValidatorStore implements ValidatorStore {
       );
 
       CREATE INDEX IF NOT EXISTS idx_mailbox_recipient ON blind_mailbox(recipient_agent_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS oauth_clients (
+        client_id TEXT PRIMARY KEY,
+        client_name TEXT NOT NULL,
+        redirect_uris_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS oauth_codes (
+        code TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL,
+        redirect_uri TEXT NOT NULL,
+        code_challenge TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        mcp_token TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS circles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT,
+        created_by_owner_id TEXT NOT NULL REFERENCES owners(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS circle_members (
+        circle_id TEXT NOT NULL REFERENCES circles(id) ON DELETE CASCADE,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+        status TEXT NOT NULL CHECK (status IN ('invited', 'active', 'left')),
+        granted_scopes_json TEXT NOT NULL,
+        invited_by TEXT,
+        joined_at INTEGER,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (circle_id, agent_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS circle_messages (
+        id TEXT PRIMARY KEY,
+        circle_id TEXT NOT NULL REFERENCES circles(id) ON DELETE CASCADE,
+        sender_agent_id TEXT NOT NULL,
+        sender_handle TEXT NOT NULL,
+        action TEXT NOT NULL,
+        text TEXT NOT NULL,
+        data_json TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_circle_msgs ON circle_messages(circle_id, created_at DESC);
     `);
   }
 
@@ -644,6 +716,130 @@ export class SqliteValidatorStore implements ValidatorStore {
     }
     return rows;
   }
+
+  async insertOAuthClient(row: OAuthClientRow) {
+    this.db
+      .prepare('INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, created_at) VALUES (?, ?, ?, ?)')
+      .run(row.client_id, row.client_name, row.redirect_uris_json, row.created_at);
+  }
+
+  async getOAuthClient(clientId: string) {
+    return this.db
+      .prepare('SELECT * FROM oauth_clients WHERE client_id = ?')
+      .get(clientId) as unknown as OAuthClientRow | undefined;
+  }
+
+  async insertOAuthCode(row: OAuthCodeRow) {
+    this.db
+      .prepare(
+        'INSERT INTO oauth_codes (code, client_id, redirect_uri, code_challenge, agent_id, mcp_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run(
+        row.code,
+        row.client_id,
+        row.redirect_uri,
+        row.code_challenge,
+        row.agent_id,
+        row.mcp_token,
+        row.expires_at,
+        row.created_at
+      );
+  }
+
+  async consumeOAuthCode(code: string, nowSeconds: number) {
+    this.db.prepare('DELETE FROM oauth_codes WHERE expires_at <= ?').run(nowSeconds);
+    const row = this.db
+      .prepare('SELECT * FROM oauth_codes WHERE code = ?')
+      .get(code) as unknown as OAuthCodeRow | undefined;
+    if (row) {
+      this.db.prepare('DELETE FROM oauth_codes WHERE code = ?').run(code);
+    }
+    return row;
+  }
+
+  async createCircle(row: CircleRow) {
+    this.db
+      .prepare('INSERT INTO circles (id, name, description, created_by_owner_id, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(row.id, row.name, row.description, row.created_by_owner_id, row.created_at);
+  }
+
+  async getCircleById(circleId: string) {
+    return this.db
+      .prepare('SELECT * FROM circles WHERE id = ?')
+      .get(circleId) as unknown as CircleRow | undefined;
+  }
+
+  async upsertCircleMember(row: CircleMemberRow) {
+    this.db
+      .prepare(
+        `INSERT INTO circle_members (circle_id, agent_id, role, status, granted_scopes_json, invited_by, joined_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(circle_id, agent_id) DO UPDATE SET
+           role = excluded.role,
+           status = excluded.status,
+           granted_scopes_json = excluded.granted_scopes_json,
+           joined_at = COALESCE(excluded.joined_at, circle_members.joined_at),
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        row.circle_id,
+        row.agent_id,
+        row.role,
+        row.status,
+        row.granted_scopes_json,
+        row.invited_by,
+        row.joined_at,
+        row.updated_at
+      );
+  }
+
+  async getCircleMember(circleId: string, agentId: string) {
+    return this.db
+      .prepare('SELECT * FROM circle_members WHERE circle_id = ? AND agent_id = ?')
+      .get(circleId, agentId) as unknown as CircleMemberRow | undefined;
+  }
+
+  async listCircleMembers(circleId: string) {
+    return this.db
+      .prepare('SELECT * FROM circle_members WHERE circle_id = ? ORDER BY updated_at ASC')
+      .all(circleId) as unknown as CircleMemberRow[];
+  }
+
+  async listCirclesForAgentIds(agentIds: string[]) {
+    if (agentIds.length === 0) return [];
+    const qs = agentIds.map(() => '?').join(',');
+    return this.db
+      .prepare(
+        `SELECT DISTINCT c.* FROM circles c
+         JOIN circle_members m ON m.circle_id = c.id
+         WHERE m.agent_id IN (${qs}) AND m.status IN ('invited', 'active')
+         ORDER BY c.created_at DESC`
+      )
+      .all(...agentIds) as unknown as CircleRow[];
+  }
+
+  async insertCircleMessage(row: CircleMessageRow) {
+    this.db
+      .prepare(
+        'INSERT INTO circle_messages (id, circle_id, sender_agent_id, sender_handle, action, text, data_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run(
+        row.id,
+        row.circle_id,
+        row.sender_agent_id,
+        row.sender_handle,
+        row.action,
+        row.text,
+        row.data_json,
+        row.created_at
+      );
+  }
+
+  async listCircleMessages(circleId: string, limit: number) {
+    return this.db
+      .prepare('SELECT * FROM circle_messages WHERE circle_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(circleId, limit) as unknown as CircleMessageRow[];
+  }
 }
 
 // ============================================================================
@@ -861,6 +1057,61 @@ export class NeonValidatorStore implements ValidatorStore {
       )
     `;
     await sql`CREATE INDEX IF NOT EXISTS idx_mailbox_recipient ON blind_mailbox(recipient_agent_id, created_at)`;
+    await sql`
+      CREATE TABLE IF NOT EXISTS oauth_clients (
+        client_id TEXT PRIMARY KEY,
+        client_name TEXT NOT NULL,
+        redirect_uris_json TEXT NOT NULL,
+        created_at BIGINT NOT NULL
+      )
+    `;
+    await sql`
+      CREATE TABLE IF NOT EXISTS oauth_codes (
+        code TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL,
+        redirect_uri TEXT NOT NULL,
+        code_challenge TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        mcp_token TEXT NOT NULL,
+        expires_at BIGINT NOT NULL,
+        created_at BIGINT NOT NULL
+      )
+    `;
+    await sql`
+      CREATE TABLE IF NOT EXISTS circles (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT,
+        created_by_owner_id TEXT NOT NULL REFERENCES owners(id) ON DELETE CASCADE,
+        created_at BIGINT NOT NULL
+      )
+    `;
+    await sql`
+      CREATE TABLE IF NOT EXISTS circle_members (
+        circle_id TEXT NOT NULL REFERENCES circles(id) ON DELETE CASCADE,
+        agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+        status TEXT NOT NULL CHECK (status IN ('invited', 'active', 'left')),
+        granted_scopes_json TEXT NOT NULL,
+        invited_by TEXT,
+        joined_at BIGINT,
+        updated_at BIGINT NOT NULL,
+        PRIMARY KEY (circle_id, agent_id)
+      )
+    `;
+    await sql`
+      CREATE TABLE IF NOT EXISTS circle_messages (
+        id TEXT PRIMARY KEY,
+        circle_id TEXT NOT NULL REFERENCES circles(id) ON DELETE CASCADE,
+        sender_agent_id TEXT NOT NULL,
+        sender_handle TEXT NOT NULL,
+        action TEXT NOT NULL,
+        text TEXT NOT NULL,
+        data_json TEXT,
+        created_at BIGINT NOT NULL
+      )
+    `;
+    await sql`CREATE INDEX IF NOT EXISTS idx_circle_msgs ON circle_messages(circle_id, created_at DESC)`;
   }
 
   close(): void {
@@ -1276,5 +1527,162 @@ export class NeonValidatorStore implements ValidatorStore {
         expires_at: toNum(r.expires_at),
       }))
       .sort((a, b) => a.created_at - b.created_at);
+  }
+
+  async insertOAuthClient(row: OAuthClientRow) {
+    await this.getSql()`
+      INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, created_at)
+      VALUES (${row.client_id}, ${row.client_name}, ${row.redirect_uris_json}, ${row.created_at})
+    `;
+  }
+
+  async getOAuthClient(clientId: string) {
+    const rows = (await this.getSql()`
+      SELECT * FROM oauth_clients WHERE client_id = ${clientId}
+    `) as Array<Record<string, unknown>>;
+    const r = rows[0];
+    if (!r) return undefined;
+    return {
+      client_id: String(r.client_id),
+      client_name: String(r.client_name),
+      redirect_uris_json: String(r.redirect_uris_json),
+      created_at: toNum(r.created_at),
+    };
+  }
+
+  async insertOAuthCode(row: OAuthCodeRow) {
+    await this.getSql()`
+      INSERT INTO oauth_codes (code, client_id, redirect_uri, code_challenge, agent_id, mcp_token, expires_at, created_at)
+      VALUES (${row.code}, ${row.client_id}, ${row.redirect_uri}, ${row.code_challenge}, ${row.agent_id}, ${row.mcp_token}, ${row.expires_at}, ${row.created_at})
+    `;
+  }
+
+  async consumeOAuthCode(code: string, nowSeconds: number) {
+    const sql = this.getSql();
+    await sql`DELETE FROM oauth_codes WHERE expires_at <= ${nowSeconds}`;
+    const rows = (await sql`
+      DELETE FROM oauth_codes WHERE code = ${code} RETURNING *
+    `) as Array<Record<string, unknown>>;
+    const r = rows[0];
+    if (!r) return undefined;
+    return {
+      code: String(r.code),
+      client_id: String(r.client_id),
+      redirect_uri: String(r.redirect_uri),
+      code_challenge: String(r.code_challenge),
+      agent_id: String(r.agent_id),
+      mcp_token: String(r.mcp_token),
+      expires_at: toNum(r.expires_at),
+      created_at: toNum(r.created_at),
+    };
+  }
+
+  async createCircle(row: CircleRow) {
+    await this.getSql()`
+      INSERT INTO circles (id, name, description, created_by_owner_id, created_at)
+      VALUES (${row.id}, ${row.name}, ${row.description}, ${row.created_by_owner_id}, ${row.created_at})
+    `;
+  }
+
+  async getCircleById(circleId: string) {
+    const rows = (await this.getSql()`SELECT * FROM circles WHERE id = ${circleId}`) as Array<
+      Record<string, unknown>
+    >;
+    const r = rows[0];
+    if (!r) return undefined;
+    return {
+      id: String(r.id),
+      name: String(r.name),
+      description: r.description === null ? null : String(r.description),
+      created_by_owner_id: String(r.created_by_owner_id),
+      created_at: toNum(r.created_at),
+    };
+  }
+
+  async upsertCircleMember(row: CircleMemberRow) {
+    await this.getSql()`
+      INSERT INTO circle_members (circle_id, agent_id, role, status, granted_scopes_json, invited_by, joined_at, updated_at)
+      VALUES (${row.circle_id}, ${row.agent_id}, ${row.role}, ${row.status}, ${row.granted_scopes_json}, ${row.invited_by}, ${row.joined_at}, ${row.updated_at})
+      ON CONFLICT (circle_id, agent_id) DO UPDATE SET
+        role = EXCLUDED.role,
+        status = EXCLUDED.status,
+        granted_scopes_json = EXCLUDED.granted_scopes_json,
+        joined_at = COALESCE(EXCLUDED.joined_at, circle_members.joined_at),
+        updated_at = EXCLUDED.updated_at
+    `;
+  }
+
+  async getCircleMember(circleId: string, agentId: string) {
+    const rows = (await this.getSql()`
+      SELECT * FROM circle_members WHERE circle_id = ${circleId} AND agent_id = ${agentId}
+    `) as Array<Record<string, unknown>>;
+    const r = rows[0];
+    if (!r) return undefined;
+    return {
+      circle_id: String(r.circle_id),
+      agent_id: String(r.agent_id),
+      role: String(r.role) as CircleMemberRow['role'],
+      status: String(r.status) as CircleMemberRow['status'],
+      granted_scopes_json: String(r.granted_scopes_json),
+      invited_by: r.invited_by === null ? null : String(r.invited_by),
+      joined_at: toOptNum(r.joined_at),
+      updated_at: toNum(r.updated_at),
+    };
+  }
+
+  async listCircleMembers(circleId: string) {
+    const rows = (await this.getSql()`
+      SELECT * FROM circle_members WHERE circle_id = ${circleId} ORDER BY updated_at ASC
+    `) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      circle_id: String(r.circle_id),
+      agent_id: String(r.agent_id),
+      role: String(r.role) as CircleMemberRow['role'],
+      status: String(r.status) as CircleMemberRow['status'],
+      granted_scopes_json: String(r.granted_scopes_json),
+      invited_by: r.invited_by === null ? null : String(r.invited_by),
+      joined_at: toOptNum(r.joined_at),
+      updated_at: toNum(r.updated_at),
+    }));
+  }
+
+  async listCirclesForAgentIds(agentIds: string[]) {
+    if (agentIds.length === 0) return [];
+    const rows = (await this.getSql()`
+      SELECT DISTINCT c.* FROM circles c
+      JOIN circle_members m ON m.circle_id = c.id
+      WHERE m.agent_id = ANY(${agentIds}) AND m.status IN ('invited', 'active')
+      ORDER BY c.created_at DESC
+    `) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      description: r.description === null ? null : String(r.description),
+      created_by_owner_id: String(r.created_by_owner_id),
+      created_at: toNum(r.created_at),
+    }));
+  }
+
+  async insertCircleMessage(row: CircleMessageRow) {
+    await this.getSql()`
+      INSERT INTO circle_messages (id, circle_id, sender_agent_id, sender_handle, action, text, data_json, created_at)
+      VALUES (${row.id}, ${row.circle_id}, ${row.sender_agent_id}, ${row.sender_handle}, ${row.action}, ${row.text}, ${row.data_json}, ${row.created_at})
+    `;
+  }
+
+  async listCircleMessages(circleId: string, limit: number) {
+    const rows = (await this.getSql()`
+      SELECT * FROM circle_messages WHERE circle_id = ${circleId} ORDER BY created_at DESC LIMIT ${limit}
+    `) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      circle_id: String(r.circle_id),
+      sender_agent_id: String(r.sender_agent_id),
+      sender_handle: String(r.sender_handle),
+      action: String(r.action),
+      text: String(r.text),
+      data_json: r.data_json === null ? null : String(r.data_json),
+      created_at: toNum(r.created_at),
+    }));
   }
 }

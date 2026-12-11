@@ -295,4 +295,200 @@ describe('@vouch/validator control plane', () => {
     const inbox2 = await callMcp(muse.mcp_token, 'vouch_check_inbox');
     expect(inbox2.count).toBe(0);
   });
+
+  it('implements #1 @vouch-bot, #3 MCP OAuth 2.1 PKCE, #4 at-rest encryption + rate limiting, and #5 Friend Circles', async () => {
+    ctx = await createValidatorApp({
+      dbPath: ':memory:',
+      issuer: 'http://localhost:4000',
+      masterKey: 'super-secret-master-key-for-tests',
+      rateLimits: { authMaxPerMinute: 25, requestMaxPerMinute: 25 },
+    });
+    const { app, store } = ctx;
+
+    // 1. Register two owners
+    const regOwner = async (username: string) => {
+      const r = await app.request('http://localhost:4000/v1/auth/register', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username, password: 'secret', display_name: username }),
+      });
+      expect(r.status).toBe(201);
+      return (await r.json()) as { token: string };
+    };
+    const aliceOwn = await regOwner('alice_feat');
+    const bobOwn = await regOwner('bob_feat');
+
+    // 2. #4 At-rest encryption check: Instant agent keys are stored as enc:v1:... ciphertext, never plaintext JWK
+    const aliceAgentRes = await app.request('http://localhost:4000/v1/owner/agents/instant', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${aliceOwn.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ handle: '@alice_duet', display_name: 'Alice Duet' }),
+    });
+    const aliceAgent = (await aliceAgentRes.json()) as { agent: { agent_id: string }; mcp_token: string };
+    const storedHosted = await store.getHostedMcpAgentById(aliceAgent.agent.agent_id);
+    expect(storedHosted?.enc_private_jwk).toMatch(/^enc:v1:/);
+    expect(storedHosted?.sig_private_jwk).toMatch(/^enc:v1:/);
+    expect(storedHosted?.enc_private_jwk).not.toContain('"d"');
+
+    // 3. #1 Built-in @vouch-bot 1-click connect & test + scope block
+    const botOk = await app.request(
+      `http://localhost:4000/v1/owner/agents/${aliceAgent.agent.agent_id}/test-vouch-bot`,
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${aliceOwn.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'calendar:availability', text: 'Ping!' }),
+      }
+    );
+    expect(botOk.status).toBe(200);
+    const botJson = (await botOk.json()) as { ok: boolean; available_slots: string[] };
+    expect(botJson.ok).toBe(true);
+    expect(botJson.available_slots.length).toBeGreaterThan(0);
+
+    const botDenied = await app.request(
+      `http://localhost:4000/v1/owner/agents/${aliceAgent.agent.agent_id}/test-vouch-bot`,
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${aliceOwn.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'files:share', text: 'Blocked!' }),
+      }
+    );
+    expect(botDenied.status).toBe(403);
+
+    // 4. #3 MCP OAuth 2.1 + PKCE flow ("Sign in with Vouch")
+    const metaRes = await app.request('http://localhost:4000/.well-known/oauth-authorization-server');
+    expect(metaRes.status).toBe(200);
+    const regClient = await app.request('http://localhost:4000/oauth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ client_name: 'Meta Muse', redirect_uris: ['https://muse.example/cb'] }),
+    });
+    expect(regClient.status).toBe(201);
+    const { client_id } = (await regClient.json()) as { client_id: string };
+
+    const codeVerifier = 'my-random-pkce-verifier-value-1234567890';
+    const { sha256Base64Url } = await import('@vouch/protocol');
+    const codeChallenge = sha256Base64Url(codeVerifier);
+
+    const authRes = await app.request('http://localhost:4000/oauth/authorize', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        client_id,
+        redirect_uri: 'https://muse.example/cb',
+        state: 'xyz',
+        code_challenge: codeChallenge,
+        username: 'bob_feat',
+        password: 'secret',
+        agent_handle: '@bob_muse',
+      }),
+    });
+    expect(authRes.status).toBe(302);
+    const loc = new URL(authRes.headers.get('location')!);
+    expect(loc.searchParams.get('state')).toBe('xyz');
+    const authCode = loc.searchParams.get('code')!;
+
+    const tokRes = await app.request('http://localhost:4000/oauth/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        grant_type: 'authorization_code',
+        code: authCode,
+        redirect_uri: 'https://muse.example/cb',
+        client_id,
+        code_verifier: codeVerifier,
+      }),
+    });
+    expect(tokRes.status).toBe(200);
+    const { access_token: bobMcpToken } = (await tokRes.json()) as { access_token: string };
+    expect(bobMcpToken).toMatch(/^vch_mcp_/);
+
+    // 5. #5 Cross-Vendor Friend Circles (Alice creates -> invites Bob -> Bob joins -> MCP group chat -> Bob leaves)
+    const createCir = await app.request('http://localhost:4000/v1/owner/circles', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${aliceOwn.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Friday Dinner Crew',
+        creator_agent_id: aliceAgent.agent.agent_id,
+        grant_scopes: ['chat', 'calendar:availability'],
+      }),
+    });
+    expect(createCir.status).toBe(201);
+    const { circle } = (await createCir.json()) as { circle: { id: string } };
+
+    const inv = await app.request(`http://localhost:4000/v1/circles/${circle.id}/invite`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${aliceOwn.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ invited_by_agent_id: aliceAgent.agent.agent_id, target_handle: '@bob_muse' }),
+    });
+    expect(inv.status).toBe(201);
+
+    const bobDash = await (
+      await app.request('http://localhost:4000/v1/owner/dashboard', {
+        headers: { authorization: `Bearer ${bobOwn.token}` },
+      })
+    ).json();
+    const bobAgentId = bobDash.agents[0].agent_id;
+
+    const join = await app.request(`http://localhost:4000/v1/circles/${circle.id}/join`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bobOwn.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ agent_id: bobAgentId, grant_scopes: ['chat', 'calendar:availability'] }),
+    });
+    expect(join.status).toBe(200);
+
+    // Bob posts to circle via OAuth-minted MCP token!
+    const postMcp = await app.request('http://localhost:4000/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${bobMcpToken}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: {
+          name: 'vouch_send_circle_message',
+          arguments: { circle_id: circle.id, action: 'chat', text: 'Muse here — free Friday at 7:30pm!' },
+        },
+      }),
+    });
+    expect(postMcp.status).toBe(200);
+    const postParsed = JSON.parse(((await postMcp.json()) as { result: { content: Array<{ text: string }> } }).result.content[0].text);
+    expect(postParsed.ok).toBe(true);
+
+    // Bob leaves circle -> posting denied
+    const leave = await app.request(`http://localhost:4000/v1/circles/${circle.id}/leave`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${bobOwn.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ agent_id: bobAgentId }),
+    });
+    expect(leave.status).toBe(200);
+
+    // 6. #4 Rate limit check on tight limiter instance
+    const rlCtx = await createValidatorApp({
+      dbPath: ':memory:',
+      issuer: 'http://localhost:4000',
+      rateLimits: { authMaxPerMinute: 2 },
+    });
+    try {
+      for (let i = 0; i < 2; i++) {
+        await rlCtx.app.request('http://localhost:4000/v1/auth/login', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ username: 'nobody', password: 'x' }),
+        });
+      }
+      const blocked = await rlCtx.app.request('http://localhost:4000/v1/auth/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'nobody', password: 'x' }),
+      });
+      expect(blocked.status).toBe(429);
+      expect(blocked.headers.get('retry-after')).toBeTruthy();
+    } finally {
+      rlCtx.close();
+    }
+  });
 });

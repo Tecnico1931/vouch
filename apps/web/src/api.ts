@@ -81,6 +81,34 @@ export interface FederatedPeer {
   last_seen_at: number;
 }
 
+export interface CircleInfo {
+  id: string;
+  name: string;
+  description: string | null;
+  created_at: number;
+  my_membership: {
+    agent_id: string;
+    role: 'owner' | 'member';
+    status: 'invited' | 'active' | 'left';
+    granted_scopes: string[];
+  } | null;
+  members: Array<{
+    agent_id: string;
+    handle: string;
+    display_name: string;
+    role: string;
+    status: string;
+    granted_scopes: string[];
+  }>;
+  messages: Array<{
+    id: string;
+    sender_handle: string;
+    action: string;
+    text: string;
+    created_at: number;
+  }>;
+}
+
 async function req<T>(path: string, opts: { method?: string; token?: string; body?: unknown } = {}): Promise<T> {
   const headers: Record<string, string> = {};
   if (opts.body !== undefined) headers['content-type'] = 'application/json';
@@ -199,6 +227,56 @@ export const api = {
     req<{ peer: FederatedPeer }>('/v1/federation/peers', {
       method: 'POST',
       body: { issuer, display_name },
+    }),
+
+  testVouchBot: (token: string, agentId: string, action: string, text: string) =>
+    req<Record<string, unknown>>(`/v1/owner/agents/${encodeURIComponent(agentId)}/test-vouch-bot`, {
+      method: 'POST',
+      token,
+      body: { action, text },
+    }),
+
+  getCircles: (token: string) => req<{ circles: CircleInfo[] }>('/v1/owner/circles', { token }),
+
+  createCircle: (
+    token: string,
+    payload: { name: string; description?: string; creator_agent_id: string; grant_scopes: string[] }
+  ) => req<{ circle: { id: string; name: string } }>('/v1/owner/circles', { method: 'POST', token, body: payload }),
+
+  inviteToCircle: (
+    token: string,
+    circleId: string,
+    payload: { invited_by_agent_id: string; target_handle: string }
+  ) =>
+    req(`/v1/circles/${encodeURIComponent(circleId)}/invite`, {
+      method: 'POST',
+      token,
+      body: payload,
+    }),
+
+  joinCircle: (token: string, circleId: string, payload: { agent_id: string; grant_scopes: string[] }) =>
+    req(`/v1/circles/${encodeURIComponent(circleId)}/join`, {
+      method: 'POST',
+      token,
+      body: payload,
+    }),
+
+  leaveCircle: (token: string, circleId: string, agent_id: string) =>
+    req(`/v1/circles/${encodeURIComponent(circleId)}/leave`, {
+      method: 'POST',
+      token,
+      body: { agent_id },
+    }),
+
+  postCircleMessage: (
+    token: string,
+    circleId: string,
+    payload: { agent_id: string; action: string; text: string }
+  ) =>
+    req(`/v1/circles/${encodeURIComponent(circleId)}/messages`, {
+      method: 'POST',
+      token,
+      body: payload,
     }),
 };
 

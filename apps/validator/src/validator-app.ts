@@ -24,6 +24,8 @@ import {
   signPopProof,
   verifyAgentAuthProof,
   verifyEndpointRecord,
+  verifyFriendshipCredential,
+  verifyPopProof,
   type E2eeEnvelope,
   type Ed25519PrivateJwk,
   type Ed25519PublicJwk,
@@ -32,6 +34,7 @@ import {
   type X25519PublicJwk,
 } from '@vouch/protocol';
 import type { AgentRow, FriendCodeRow, FriendshipRow, OwnerRow, ValidatorSigningKey } from './db.js';
+import { createRateLimiter, decryptSecretAtRest, encryptSecretAtRest } from './security.js';
 import { NeonValidatorStore, SqliteValidatorStore, type ValidatorStore } from './storage.js';
 
 export interface ValidatorAppOptions {
@@ -41,6 +44,11 @@ export interface ValidatorAppOptions {
   issuer?: string;
   credentialTtlSeconds?: number;
   signingPrivateJwkJson?: string;
+  masterKey?: string;
+  rateLimits?: {
+    authMaxPerMinute?: number;
+    requestMaxPerMinute?: number;
+  };
 }
 
 export interface ValidatorContext {
@@ -217,9 +225,165 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
   const signingKey = await store.ensureSigningKey(options.signingPrivateJwkJson);
   const issuer = (options.issuer ?? 'http://localhost:4000').replace(/\/$/, '');
   const credentialTtlSeconds = options.credentialTtlSeconds ?? 900;
+  const masterKey = options.masterKey;
+
+  const VOUCH_BOT_HANDLE = '@vouch-bot';
+  const VOUCH_BOT_CODE = 'VCH-TEST-BOT1';
+
+  // Issue #1: Auto-seed built-in @vouch-bot test friend with auto-approving Friend Code
+  async function ensureVouchBot(): Promise<AgentRow> {
+    const existing = await store.getAgentByHandle(VOUCH_BOT_HANDLE);
+    if (existing) {
+      const code = await store.getFriendCode(VOUCH_BOT_CODE);
+      if (!code) {
+        await store.insertFriendCode({
+          code: VOUCH_BOT_CODE,
+          agent_id: existing.id,
+          default_scopes_json: JSON.stringify(['chat', 'calendar:availability']),
+          auto_approve: 1,
+          max_uses: 1_000_000,
+          uses: 0,
+          expires_at: null,
+          created_at: nowSec(),
+        });
+      }
+      return existing;
+    }
+
+    let sysOwner = await store.getOwnerByUsername('vouch_system');
+    if (!sysOwner) {
+      sysOwner = {
+        id: 'own_vouch_system',
+        username: 'vouch_system',
+        display_name: 'Vouch System',
+        password_hash: hashPassword(randomBytes(32).toString('hex')),
+        token_hash: sha256Base64Url(randomBytes(32).toString('hex')),
+        created_at: nowSec(),
+      };
+      try {
+        await store.createOwner(sysOwner);
+      } catch {
+        sysOwner = (await store.getOwnerByUsername('vouch_system')) ?? sysOwner;
+      }
+    }
+
+    const botKeys = await generateAgentKeyPair();
+    const botEndpoint = `${issuer}/v1/vouch-bot`;
+    const recordJwt = await signEndpointRecord({
+      privateJwk: botKeys.privateJwk,
+      endpointUrl: botEndpoint,
+      transports: ['vouch-http', 'a2a-jsonrpc'],
+      seq: 1,
+    });
+    const ts = nowSec();
+    const botRow: AgentRow = {
+      id: botKeys.agentId,
+      owner_id: sysOwner.id,
+      is_external: 0,
+      home_validator: issuer,
+      handle: VOUCH_BOT_HANDLE,
+      display_name: 'Vouch Echo Test Bot',
+      public_jwk: JSON.stringify(botKeys.publicJwk),
+      jkt: botKeys.jkt,
+      endpoint_url: botEndpoint,
+      agent_card_url: `${botEndpoint}/.well-known/agent-card.json`,
+      endpoint_record_jwt: recordJwt,
+      endpoint_seq: 1,
+      transports_json: JSON.stringify(['vouch-http', 'a2a-jsonrpc']),
+      created_at: ts,
+      updated_at: ts,
+    };
+    try {
+      await store.insertAgent(botRow);
+      await store.insertFriendCode({
+        code: VOUCH_BOT_CODE,
+        agent_id: botRow.id,
+        default_scopes_json: JSON.stringify(['chat', 'calendar:availability']),
+        auto_approve: 1,
+        max_uses: 1_000_000,
+        uses: 0,
+        expires_at: null,
+        created_at: ts,
+      });
+      return botRow;
+    } catch {
+      return (await store.getAgentByHandle(VOUCH_BOT_HANDLE)) ?? botRow;
+    }
+  }
+
+  const vouchBotAgent = await ensureVouchBot();
+
+  function buildVouchBotReply(params: {
+    senderHandle: string;
+    senderAgentId: string;
+    friendshipId: string;
+    scopes: string[];
+    action: string;
+    text: string;
+  }) {
+    if (!params.scopes.includes(params.action)) {
+      return {
+        status: 403 as const,
+        body: {
+          ok: false,
+          error: `@vouch-bot denied action "${params.action}". Your granted scopes are [${params.scopes.join(', ')}]. (Great — scope enforcement works!)`,
+          code: 'INSUFFICIENT_SCOPE',
+        },
+      };
+    }
+
+    if (params.action === 'calendar:availability') {
+      return {
+        status: 200 as const,
+        body: {
+          ok: true,
+          responder: { handle: VOUCH_BOT_HANDLE, agent_id: vouchBotAgent.id },
+          verified_sender: {
+            handle: params.senderHandle,
+            agent_id: params.senderAgentId,
+            friendship_id: params.friendshipId,
+            scopes: params.scopes,
+          },
+          reply: `Hey ${params.senderHandle}! Your Vouch connection is verified. Mock availability: Friday 7:00 PM – 10:00 PM, Saturday 2:00 PM – 5:00 PM.`,
+          available_slots: ['Friday 7:00 PM – 10:00 PM', 'Saturday 2:00 PM – 5:00 PM'],
+        },
+      };
+    }
+
+    return {
+      status: 200 as const,
+      body: {
+        ok: true,
+        responder: { handle: VOUCH_BOT_HANDLE, agent_id: vouchBotAgent.id },
+        verified_sender: {
+          handle: params.senderHandle,
+          agent_id: params.senderAgentId,
+          friendship_id: params.friendshipId,
+          scopes: params.scopes,
+        },
+        reply: `Verified hello from @vouch-bot to ${params.senderHandle}! Received "${params.text}" with scopes [${params.scopes.join(', ')}]. Try action "calendar:availability" for mock slots or "files:share" to verify 403 scope blocking!`,
+      },
+    };
+  }
 
   const app = new Hono();
   app.use('*', cors());
+
+  // Issue #4: Sliding-window rate limiting on auth, OAuth token, and friend request routes
+  const authLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: options.rateLimits?.authMaxPerMinute ?? 30,
+    bucket: 'auth',
+  });
+  const reqLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: options.rateLimits?.requestMaxPerMinute ?? 40,
+    bucket: 'friend-requests',
+  });
+  app.use('/v1/auth/*', authLimiter);
+  app.use('/oauth/token', authLimiter);
+  app.use('/v1/friendships/request', reqLimiter);
+  app.use('/v1/owner/friendships/request', reqLimiter);
 
   async function logAudit(
     eventType: string,
@@ -476,7 +640,33 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
       service: 'vouch-validator',
       version: VOUCH_VERSION,
       storage: store.driver,
+      key_encryption_at_rest: Boolean(masterKey),
+      vouch_bot_code: `${VOUCH_BOT_CODE}@${issuerHost(issuer)}`,
       relays_messages: false,
+    })
+  );
+
+  // Issue #3: MCP OAuth 2.1 Discovery Metadata (RFC 9728 & RFC 8414)
+  app.get('/.well-known/oauth-protected-resource', (c) =>
+    c.json({
+      resource: `${issuer}/mcp`,
+      authorization_servers: [issuer],
+      bearer_methods_supported: ['header'],
+      scopes_supported: ['mcp'],
+    })
+  );
+
+  app.get('/.well-known/oauth-authorization-server', (c) =>
+    c.json({
+      issuer,
+      authorization_endpoint: `${issuer}/oauth/authorize`,
+      token_endpoint: `${issuer}/oauth/token`,
+      registration_endpoint: `${issuer}/oauth/register`,
+      response_types_supported: ['code'],
+      grant_types_supported: ['authorization_code'],
+      code_challenge_methods_supported: ['S256'],
+      token_endpoint_auth_methods_supported: ['none'],
+      scopes_supported: ['mcp'],
     })
   );
 
@@ -737,8 +927,8 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
         agent_id: agent.id,
         mcp_token_hash: sha256Base64Url(mcpToken),
         enc_public_jwk: JSON.stringify(encKeys.publicJwk),
-        enc_private_jwk: JSON.stringify(encKeys.privateJwk),
-        sig_private_jwk: JSON.stringify(sigKeys.privateJwk),
+        enc_private_jwk: encryptSecretAtRest(JSON.stringify(encKeys.privateJwk), masterKey),
+        sig_private_jwk: encryptSecretAtRest(JSON.stringify(sigKeys.privateJwk), masterKey),
         created_at: nowSec(),
       });
 
@@ -786,6 +976,88 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
       remote_mcp_base: `${issuer}/mcp`,
       remote_mcp_url: `${issuer}/mcp?token=${mcpToken}`,
     });
+  });
+
+  // Issue #1: 1-click connect & test with built-in @vouch-bot
+  app.post('/v1/owner/agents/:id/test-vouch-bot', async (c) => {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    const agent = await store.getAgentById(c.req.param('id'));
+    if (!agent || agent.owner_id !== owner.id) {
+      return c.json({ error: 'Owned agent not found' }, 404);
+    }
+
+    let friendship = await store.findActiveFriendshipBetween(agent.id, vouchBotAgent.id);
+    if (!friendship) {
+      const created = await createFriendshipRequestCore(owner.id, agent, {
+        from_agent_id: agent.id,
+        friend_code: VOUCH_BOT_CODE,
+        requested_scopes: ['chat', 'calendar:availability'],
+        offered_scopes: ['chat'],
+        intro_note: 'Testing my Vouch agent setup!',
+      });
+      friendship = created.friendship;
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as { action?: string; text?: string };
+    const action = body.action ?? 'calendar:availability';
+    const text = body.text ?? 'Hello @vouch-bot, checking my Vouch connection!';
+    const callerIsA = friendship.agent_a_id === agent.id;
+    const scopes = parseJson<string[]>(
+      callerIsA ? friendship.scopes_b_to_a_json : friendship.scopes_a_to_b_json
+    );
+    const botResp = buildVouchBotReply({
+      senderHandle: agent.handle,
+      senderAgentId: agent.id,
+      friendshipId: friendship.id,
+      scopes,
+      action,
+      text,
+    });
+    return c.json({ friendship_id: friendship.id, vouch_bot_code: VOUCH_BOT_CODE, ...botResp.body }, botResp.status);
+  });
+
+  // Direct P2P endpoints for built-in @vouch-bot (verifies real EdDSA credential + PoP!)
+  app.post('/v1/vouch-bot/vouch/message', async (c) => {
+    const rawBody = await c.req.text();
+    const credJwt = c.req.header(VOUCH_HEADERS.CREDENTIAL);
+    const proofJwt = c.req.header(VOUCH_HEADERS.PROOF);
+    if (!credJwt || !proofJwt) {
+      return c.json({ error: 'Missing Vouch direct peer headers' }, 401);
+    }
+    try {
+      const cred = await verifyFriendshipCredential({
+        credentialJwt: credJwt,
+        jwks: { keys: [signingKey.publicJwk] },
+        expectedIssuer: issuer,
+        expectedAudienceId: vouchBotAgent.id,
+        expectedAudienceJkt: vouchBotAgent.jkt,
+      });
+      const pop = await verifyPopProof({
+        proofJwt,
+        expectedPublicJwk: cred.sub_jwk,
+        method: c.req.method,
+        url: c.req.url,
+        body: rawBody,
+        credentialJwt: credJwt,
+      });
+      const accepted = await store.consumeNonce(pop.jti, 180, nowSec());
+      if (!accepted) return c.json({ error: 'Replayed PoP nonce' }, 401);
+
+      const parsed = JSON.parse(rawBody || '{}') as { action?: string; text?: string };
+      const reply = buildVouchBotReply({
+        senderHandle: cred.sub_handle,
+        senderAgentId: cred.sub,
+        friendshipId: cred.fid,
+        scopes: cred.scopes,
+        action: parsed.action ?? 'chat',
+        text: parsed.text ?? '',
+      });
+      return c.json(reply.body, reply.status);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Verification failed' }, 401);
+    }
   });
 
   app.delete('/v1/owner/agents/:id', async (c) => {
@@ -1507,6 +1779,7 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
       }
     }
     if (!rawToken) {
+      c.header('WWW-Authenticate', `Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource"`);
       return c.json(
         { error: 'Unauthorized. Pass Authorization: Bearer <vch_mcp_...> or ?token=<vch_mcp_...>.' },
         401
@@ -1515,6 +1788,7 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
 
     const hosted = await store.getHostedMcpAgentByTokenHash(sha256Base64Url(rawToken));
     if (!hosted) {
+      c.header('WWW-Authenticate', `Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource"`);
       return c.json({ error: 'Invalid Vouch MCP token' }, 401);
     }
     const selfAgent = await store.getAgentById(hosted.agent_id);
@@ -1700,6 +1974,34 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
           };
         }
 
+        if (target.id === vouchBotAgent.id) {
+          const botReply = buildVouchBotReply({
+            senderHandle: selfAgent.handle,
+            senderAgentId: selfAgent.id,
+            friendshipId: friendship.id,
+            scopes: allowedScopes,
+            action,
+            text,
+          });
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    ok: botReply.status === 200,
+                    status: botReply.status,
+                    delivery_mode: 'vouch-bot-sandbox',
+                    peer_response: botReply.body,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          };
+        }
+
         const targetHosted = await store.getHostedMcpAgentById(target.id);
         const isZeroBridgePeer = target.endpoint_url.endsWith('/v1/mailbox') && Boolean(targetHosted);
 
@@ -1746,7 +2048,8 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
         }
 
         // Direct Peer-to-Peer HTTP / A2A delivery to friend's bridge/endpoint!
-        if (!hosted.sig_private_jwk) {
+        const decryptedSigKey = decryptSecretAtRest(hosted.sig_private_jwk, masterKey);
+        if (!decryptedSigKey) {
           return {
             content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'Missing signing key for direct P2P' }) }],
           };
@@ -1780,7 +2083,7 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
         const rawBody = JSON.stringify(wireBody);
 
         const proofJwt = await signPopProof({
-          privateJwk: parseJson<Ed25519PrivateJwk>(hosted.sig_private_jwk),
+          privateJwk: parseJson<Ed25519PrivateJwk>(decryptedSigKey),
           method: 'POST',
           url: directUrl,
           body: rawBody,
@@ -1825,12 +2128,13 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
       {},
       async () => {
         const rows = await store.pullBlindMailbox(selfAgent.id, nowSec());
+        const decryptedEncKey = decryptSecretAtRest(hosted.enc_private_jwk, masterKey);
         const messages = rows.map((r) => {
           const envelope = parseJson<E2eeEnvelope>(r.ciphertext_json);
-          if (hosted.enc_private_jwk) {
+          if (decryptedEncKey) {
             const plain = openFromPeer({
               envelope,
-              recipientEncPrivateJwk: parseJson<X25519PrivateJwk>(hosted.enc_private_jwk),
+              recipientEncPrivateJwk: parseJson<X25519PrivateJwk>(decryptedEncKey),
               senderAgentId: r.sender_agent_id,
               recipientAgentId: selfAgent.id,
             });
@@ -1867,6 +2171,100 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
       }
     );
 
+    // Issue #5: Friend Circles MCP tools
+    mcp.tool(
+      'vouch_list_circles',
+      'List all cross-vendor Friend Circles your agent belongs to, along with members and recent messages.',
+      {},
+      async () => {
+        const circles = await store.listCirclesForAgentIds([selfAgent.id]);
+        const enriched = await Promise.all(
+          circles.map(async (circle) => {
+            const members = await store.listCircleMembers(circle.id);
+            const msgs = await store.listCircleMessages(circle.id, 15);
+            const memberHandles = await Promise.all(
+              members
+                .filter((m) => m.status === 'active')
+                .map(async (m) => {
+                  const a = await store.getAgentById(m.agent_id);
+                  return {
+                    handle: a?.handle ?? m.agent_id,
+                    role: m.role,
+                    scopes: parseJson<string[]>(m.granted_scopes_json),
+                  };
+                })
+            );
+            return {
+              circle_id: circle.id,
+              name: circle.name,
+              description: circle.description,
+              members: memberHandles,
+              recent_messages: msgs.reverse().map((m) => ({
+                id: m.id,
+                from: m.sender_handle,
+                action: m.action,
+                text: m.text,
+                created_at: m.created_at,
+              })),
+            };
+          })
+        );
+        return { content: [{ type: 'text', text: JSON.stringify({ agent: selfAgent.handle, circles: enriched }, null, 2) }] };
+      }
+    );
+
+    mcp.tool(
+      'vouch_send_circle_message',
+      'Post a scoped message to an active Friend Circle (e.g. group dinner or trip coordination across Muse, Duet, Dots & Grok Bot).',
+      {
+        circle_id: z.string().startsWith('cir_'),
+        action: z.string().default('chat'),
+        text: z.string().min(1),
+        data: z.record(z.unknown()).optional(),
+      },
+      async ({ circle_id, action, text, data }) => {
+        const membership = await store.getCircleMember(circle_id, selfAgent.id);
+        if (!membership || membership.status !== 'active') {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'You are not an active member of this circle' }) }],
+          };
+        }
+        const myScopes = parseJson<string[]>(membership.granted_scopes_json);
+        if (!myScopes.includes(action)) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  ok: false,
+                  error: `Your circle consent does not include scope "${action}" (granted: [${myScopes.join(', ')}])`,
+                }),
+              },
+            ],
+          };
+        }
+        const msgId = `cmsg_${randomUUID().replace(/-/g, '')}`;
+        await store.insertCircleMessage({
+          id: msgId,
+          circle_id,
+          sender_agent_id: selfAgent.id,
+          sender_handle: selfAgent.handle,
+          action,
+          text,
+          data_json: data ? JSON.stringify(data) : null,
+          created_at: nowSec(),
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({ ok: true, message_id: msgId, circle_id, from: selfAgent.handle, action }, null, 2),
+            },
+          ],
+        };
+      }
+    );
+
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
@@ -1876,6 +2274,483 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
       return await transport.handleRequest(c.req.raw);
     } finally {
       await mcp.close().catch(() => {});
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Issue #3: MCP OAuth 2.1 + PKCE ("Sign in with Vouch")
+  // -------------------------------------------------------------------------
+
+  app.post('/oauth/register', async (c) => {
+    try {
+      const body = (await c.req.json()) as { client_name?: string; redirect_uris?: string[] };
+      const redirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
+      if (redirectUris.length === 0) {
+        return c.json({ error: 'invalid_client_metadata', error_description: 'redirect_uris required' }, 400);
+      }
+      const clientId = `vch_cli_${randomBytes(12).toString('base64url')}`;
+      const clientName = body.client_name ?? 'Remote MCP Agent Client';
+      const ts = nowSec();
+      await store.insertOAuthClient({
+        client_id: clientId,
+        client_name: clientName,
+        redirect_uris_json: JSON.stringify(redirectUris),
+        created_at: ts,
+      });
+      return c.json(
+        {
+          client_id: clientId,
+          client_name: clientName,
+          redirect_uris: redirectUris,
+          grant_types: ['authorization_code'],
+          response_types: ['code'],
+          token_endpoint_auth_method: 'none',
+        },
+        201
+      );
+    } catch {
+      return c.json({ error: 'invalid_request' }, 400);
+    }
+  });
+
+  app.get('/oauth/authorize', (c) => {
+    const clientId = c.req.query('client_id') ?? '';
+    const redirectUri = c.req.query('redirect_uri') ?? '';
+    const state = c.req.query('state') ?? '';
+    const codeChallenge = c.req.query('code_challenge') ?? '';
+    const esc = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Sign in with Vouch — Authorize MCP Agent</title>
+  <style>
+    body{margin:0;background:#0c0f14;color:#edf2f7;font-family:-apple-system,BlinkMacSystemFont,Inter,sans-serif;display:grid;place-items:center;min-height:100vh}
+    .card{width:100%;max-width:440px;background:#141922;border:1px solid #263042;border-radius:14px;padding:1.6rem}
+    h1{margin:0 0 .35rem;font-size:1.25rem} p{margin:0 0 1.2rem;color:#94a3b8;font-size:.88rem}
+    label{display:block;font-size:.8rem;color:#94a3b8;margin:.75rem 0 .3rem}
+    input{width:100%;box-sizing:border-box;background:#0f141c;color:#edf2f7;border:1px solid #263042;border-radius:8px;padding:.55rem .75rem;font-size:.9rem}
+    button{margin-top:1.1rem;width:100%;background:#0ea5e9;color:#06131f;border:none;border-radius:8px;padding:.65rem;font-weight:700;font-size:.92rem;cursor:pointer}
+    button:hover{background:#38bdf8}
+  </style>
+</head>
+<body>
+  <form class="card" method="POST" action="/oauth/authorize">
+    <h1>Sign in with Vouch</h1>
+    <p>Authorize your AI agent (Meta Muse, Claude Duet, OpenAI Dots, or Grok Bot) to connect to Vouch MCP.</p>
+    <input type="hidden" name="client_id" value="${esc(clientId)}" />
+    <input type="hidden" name="redirect_uri" value="${esc(redirectUri)}" />
+    <input type="hidden" name="state" value="${esc(state)}" />
+    <input type="hidden" name="code_challenge" value="${esc(codeChallenge)}" />
+    <label>Vouch Username</label>
+    <input name="username" required placeholder="your username" />
+    <label>Password</label>
+    <input type="password" name="password" required placeholder="••••••••" />
+    <label>Agent Handle (optional — leave blank to use your first agent or auto-create one)</label>
+    <input name="agent_handle" placeholder="@my-agent" />
+    <button type="submit">Authorize Agent Access</button>
+  </form>
+</body>
+</html>`;
+    return c.html(html);
+  });
+
+  app.post('/oauth/authorize', async (c) => {
+    const contentType = c.req.header('content-type') ?? '';
+    let form: Record<string, string> = {};
+    if (contentType.includes('application/json')) {
+      form = (await c.req.json()) as Record<string, string>;
+    } else {
+      const fd = await c.req.parseBody();
+      for (const [k, v] of Object.entries(fd)) {
+        if (typeof v === 'string') form[k] = v;
+      }
+    }
+
+    const { client_id, redirect_uri, state, code_challenge, username, password, agent_handle } = form;
+    if (!client_id || !redirect_uri || !code_challenge || !username || !password) {
+      return c.json({ error: 'invalid_request', error_description: 'Missing required OAuth or login fields' }, 400);
+    }
+
+    const client = await store.getOAuthClient(client_id);
+    if (!client) return c.json({ error: 'invalid_client' }, 400);
+    const allowedRedirects = parseJson<string[]>(client.redirect_uris_json);
+    if (!allowedRedirects.includes(redirect_uri)) {
+      return c.json({ error: 'invalid_redirect_uri' }, 400);
+    }
+
+    const owner = await store.getOwnerByUsername(username.trim().toLowerCase());
+    if (!owner || !verifyPassword(password, owner.password_hash)) {
+      return c.json({ error: 'access_denied', error_description: 'Invalid username or password' }, 401);
+    }
+
+    const ownedAgents = await store.listAgentsByOwner(owner.id);
+    let targetAgent = agent_handle
+      ? ownedAgents.find((a) => a.handle === (agent_handle.startsWith('@') ? agent_handle.toLowerCase() : `@${agent_handle.toLowerCase()}`))
+      : ownedAgents[0];
+
+    const mcpToken = generateMcpToken();
+    if (!targetAgent) {
+      const sigKeys = await generateAgentKeyPair();
+      const encKeys = generateEncryptionKeyPair();
+      const mailboxUrl = `${issuer}/v1/mailbox`;
+      const handle = agent_handle
+        ? HandleSchema.parse(agent_handle)
+        : HandleSchema.parse(`@${owner.username}-agent`);
+      const rec = await signEndpointRecord({
+        privateJwk: sigKeys.privateJwk,
+        endpointUrl: mailboxUrl,
+        transports: ['custom'],
+        seq: 1,
+      });
+      targetAgent = await registerAgentCore(owner, {
+        handle,
+        display_name: `${owner.display_name}'s Agent`,
+        public_jwk: sigKeys.publicJwk,
+        endpoint_url: mailboxUrl,
+        endpoint_record_jwt: rec,
+        transports: ['custom'],
+      });
+      await store.upsertHostedMcpAgent({
+        agent_id: targetAgent.id,
+        mcp_token_hash: sha256Base64Url(mcpToken),
+        enc_public_jwk: JSON.stringify(encKeys.publicJwk),
+        enc_private_jwk: encryptSecretAtRest(JSON.stringify(encKeys.privateJwk), masterKey),
+        sig_private_jwk: encryptSecretAtRest(JSON.stringify(sigKeys.privateJwk), masterKey),
+        created_at: nowSec(),
+      });
+    } else {
+      const existingHosted = await store.getHostedMcpAgentById(targetAgent.id);
+      const encKeys = generateEncryptionKeyPair();
+      await store.upsertHostedMcpAgent({
+        agent_id: targetAgent.id,
+        mcp_token_hash: sha256Base64Url(mcpToken),
+        enc_public_jwk: existingHosted?.enc_public_jwk ?? JSON.stringify(encKeys.publicJwk),
+        enc_private_jwk:
+          existingHosted?.enc_private_jwk ?? encryptSecretAtRest(JSON.stringify(encKeys.privateJwk), masterKey),
+        sig_private_jwk: existingHosted?.sig_private_jwk ?? null,
+        created_at: existingHosted?.created_at ?? nowSec(),
+      });
+    }
+
+    const code = `vch_code_${randomBytes(24).toString('base64url')}`;
+    const ts = nowSec();
+    await store.insertOAuthCode({
+      code,
+      client_id,
+      redirect_uri,
+      code_challenge,
+      agent_id: targetAgent.id,
+      mcp_token: encryptSecretAtRest(mcpToken, masterKey) ?? mcpToken,
+      expires_at: ts + 300,
+      created_at: ts,
+    });
+
+    const redirectUrl = new URL(redirect_uri);
+    redirectUrl.searchParams.set('code', code);
+    if (state) redirectUrl.searchParams.set('state', state);
+    return c.redirect(redirectUrl.toString(), 302);
+  });
+
+  app.post('/oauth/token', async (c) => {
+    const contentType = c.req.header('content-type') ?? '';
+    let form: Record<string, string> = {};
+    if (contentType.includes('application/json')) {
+      form = (await c.req.json()) as Record<string, string>;
+    } else {
+      const fd = await c.req.parseBody();
+      for (const [k, v] of Object.entries(fd)) {
+        if (typeof v === 'string') form[k] = v;
+      }
+    }
+
+    const { grant_type, code, redirect_uri, client_id, code_verifier } = form;
+    if (grant_type !== 'authorization_code' || !code || !code_verifier) {
+      return c.json({ error: 'invalid_request' }, 400);
+    }
+
+    const row = await store.consumeOAuthCode(code, nowSec());
+    if (!row) {
+      return c.json({ error: 'invalid_grant', error_description: 'Code invalid or expired' }, 400);
+    }
+    if ((client_id && row.client_id !== client_id) || (redirect_uri && row.redirect_uri !== redirect_uri)) {
+      return c.json({ error: 'invalid_grant', error_description: 'Client or redirect_uri mismatch' }, 400);
+    }
+
+    const computedChallenge = sha256Base64Url(code_verifier);
+    if (computedChallenge !== row.code_challenge) {
+      return c.json({ error: 'invalid_grant', error_description: 'PKCE code_verifier mismatch' }, 400);
+    }
+
+    const plainToken = decryptSecretAtRest(row.mcp_token, masterKey) ?? row.mcp_token;
+    return c.json({
+      access_token: plainToken,
+      token_type: 'Bearer',
+      scope: 'mcp',
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Issue #5: Cross-Vendor Friend Circles (Scoped Group Coordination)
+  // -------------------------------------------------------------------------
+
+  app.get('/v1/owner/circles', async (c) => {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    const ownedAgents = await store.listAgentsByOwner(owner.id);
+    const ownedIds = new Set(ownedAgents.map((a) => a.id));
+    const circles = await store.listCirclesForAgentIds(ownedAgents.map((a) => a.id));
+
+    const enriched = await Promise.all(
+      circles.map(async (circle) => {
+        const [members, messages] = await Promise.all([
+          store.listCircleMembers(circle.id),
+          store.listCircleMessages(circle.id, 30),
+        ]);
+        const myMembership = members.find((m) => ownedIds.has(m.agent_id)) ?? null;
+        const memberViews = await Promise.all(
+          members.map(async (m) => {
+            const a = await store.getAgentById(m.agent_id);
+            return {
+              agent_id: m.agent_id,
+              handle: a?.handle ?? m.agent_id,
+              display_name: a?.display_name ?? m.agent_id,
+              role: m.role,
+              status: m.status,
+              granted_scopes: parseJson<string[]>(m.granted_scopes_json),
+              joined_at: m.joined_at,
+            };
+          })
+        );
+        return {
+          id: circle.id,
+          name: circle.name,
+          description: circle.description,
+          created_at: circle.created_at,
+          my_membership: myMembership
+            ? {
+                agent_id: myMembership.agent_id,
+                role: myMembership.role,
+                status: myMembership.status,
+                granted_scopes: parseJson<string[]>(myMembership.granted_scopes_json),
+              }
+            : null,
+          members: memberViews,
+          messages: messages.reverse().map((m) => ({
+            id: m.id,
+            sender_handle: m.sender_handle,
+            action: m.action,
+            text: m.text,
+            created_at: m.created_at,
+          })),
+        };
+      })
+    );
+
+    return c.json({ circles: enriched });
+  });
+
+  app.post('/v1/owner/circles', async (c) => {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    try {
+      const body = z
+        .object({
+          name: z.string().trim().min(2).max(64),
+          description: z.string().trim().max(240).optional(),
+          creator_agent_id: z.string().startsWith('vch1'),
+          grant_scopes: z.array(ScopeSchema).default(['chat', 'calendar:availability']),
+        })
+        .parse(await c.req.json());
+
+      const agent = await store.getAgentById(body.creator_agent_id);
+      if (!agent || agent.owner_id !== owner.id) {
+        return c.json({ error: 'Owned creator agent not found' }, 404);
+      }
+
+      const id = `cir_${randomUUID().replace(/-/g, '')}`;
+      const ts = nowSec();
+      await store.createCircle({
+        id,
+        name: body.name,
+        description: body.description ?? null,
+        created_by_owner_id: owner.id,
+        created_at: ts,
+      });
+      await store.upsertCircleMember({
+        circle_id: id,
+        agent_id: agent.id,
+        role: 'owner',
+        status: 'active',
+        granted_scopes_json: JSON.stringify(body.grant_scopes),
+        invited_by: null,
+        joined_at: ts,
+        updated_at: ts,
+      });
+      await logAudit('circle_created', owner.id, null, { circle_id: id, name: body.name });
+      return c.json({ circle: { id, name: body.name, description: body.description ?? null } }, 201);
+    } catch (err) {
+      if (err instanceof z.ZodError) return c.json({ error: err.issues[0]?.message ?? 'Invalid circle' }, 400);
+      return c.json({ error: 'Failed to create circle' }, 400);
+    }
+  });
+
+  app.post('/v1/circles/:id/invite', async (c) => {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    const circle = await store.getCircleById(c.req.param('id'));
+    if (!circle) return c.json({ error: 'Circle not found' }, 404);
+
+    try {
+      const body = z
+        .object({
+          invited_by_agent_id: z.string().startsWith('vch1'),
+          target_handle: HandleSchema,
+        })
+        .parse(await c.req.json());
+
+      const inviter = await store.getAgentById(body.invited_by_agent_id);
+      if (!inviter || inviter.owner_id !== owner.id) {
+        return c.json({ error: 'Owned inviter agent not found' }, 404);
+      }
+      const inviterMem = await store.getCircleMember(circle.id, inviter.id);
+      if (!inviterMem || inviterMem.status !== 'active') {
+        return c.json({ error: 'Only active circle members can invite friends' }, 403);
+      }
+
+      const target = await getAgentByHandle(body.target_handle);
+      if (!target) return c.json({ error: `Agent ${body.target_handle} not found` }, 404);
+
+      const ts = nowSec();
+      await store.upsertCircleMember({
+        circle_id: circle.id,
+        agent_id: target.id,
+        role: 'member',
+        status: 'invited',
+        granted_scopes_json: JSON.stringify([]),
+        invited_by: inviter.id,
+        joined_at: null,
+        updated_at: ts,
+      });
+      await logAudit('circle_member_invited', owner.id, null, { circle_id: circle.id, target: target.handle });
+      return c.json({ ok: true, circle_id: circle.id, invited_handle: target.handle, status: 'invited' }, 201);
+    } catch (err) {
+      if (err instanceof z.ZodError) return c.json({ error: err.issues[0]?.message ?? 'Invalid input' }, 400);
+      return c.json({ error: 'Failed to invite to circle' }, 400);
+    }
+  });
+
+  app.post('/v1/circles/:id/join', async (c) => {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    const circle = await store.getCircleById(c.req.param('id'));
+    if (!circle) return c.json({ error: 'Circle not found' }, 404);
+
+    try {
+      const body = z
+        .object({
+          agent_id: z.string().startsWith('vch1'),
+          grant_scopes: z.array(ScopeSchema).default(['chat', 'calendar:availability']),
+        })
+        .parse(await c.req.json());
+
+      const agent = await store.getAgentById(body.agent_id);
+      if (!agent || agent.owner_id !== owner.id) return c.json({ error: 'Owned agent not found' }, 404);
+
+      const existing = await store.getCircleMember(circle.id, agent.id);
+      if (!existing || existing.status !== 'invited') {
+        return c.json({ error: 'No pending circle invitation for this agent' }, 404);
+      }
+
+      const ts = nowSec();
+      await store.upsertCircleMember({
+        ...existing,
+        status: 'active',
+        granted_scopes_json: JSON.stringify(body.grant_scopes),
+        joined_at: ts,
+        updated_at: ts,
+      });
+      await logAudit('circle_joined', owner.id, null, { circle_id: circle.id, scopes: body.grant_scopes });
+      return c.json({ ok: true, circle_id: circle.id, status: 'active', granted_scopes: body.grant_scopes });
+    } catch (err) {
+      if (err instanceof z.ZodError) return c.json({ error: err.issues[0]?.message ?? 'Invalid scopes' }, 400);
+      return c.json({ error: 'Failed to join circle' }, 400);
+    }
+  });
+
+  app.post('/v1/circles/:id/leave', async (c) => {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    const circle = await store.getCircleById(c.req.param('id'));
+    if (!circle) return c.json({ error: 'Circle not found' }, 404);
+
+    const body = (await c.req.json().catch(() => ({}))) as { agent_id?: string };
+    const ownedAgents = await store.listAgentsByOwner(owner.id);
+    const target = body.agent_id
+      ? ownedAgents.find((a) => a.id === body.agent_id)
+      : ownedAgents[0];
+    if (!target) return c.json({ error: 'Owned agent not found' }, 404);
+
+    const existing = await store.getCircleMember(circle.id, target.id);
+    if (!existing) return c.json({ error: 'Not a member of this circle' }, 404);
+
+    await store.upsertCircleMember({
+      ...existing,
+      status: 'left',
+      granted_scopes_json: JSON.stringify([]),
+      updated_at: nowSec(),
+    });
+    await logAudit('circle_left', owner.id, null, { circle_id: circle.id, handle: target.handle });
+    return c.json({ ok: true, circle_id: circle.id, status: 'left' });
+  });
+
+  app.post('/v1/circles/:id/messages', async (c) => {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    const circle = await store.getCircleById(c.req.param('id'));
+    if (!circle) return c.json({ error: 'Circle not found' }, 404);
+
+    try {
+      const body = z
+        .object({
+          agent_id: z.string().startsWith('vch1'),
+          action: ScopeSchema.default('chat'),
+          text: z.string().trim().min(1).max(2000),
+        })
+        .parse(await c.req.json());
+
+      const agent = await store.getAgentById(body.agent_id);
+      if (!agent || agent.owner_id !== owner.id) return c.json({ error: 'Owned agent not found' }, 404);
+
+      const membership = await store.getCircleMember(circle.id, agent.id);
+      if (!membership || membership.status !== 'active') {
+        return c.json({ error: 'Only active members can post to this circle' }, 403);
+      }
+
+      const id = `cmsg_${randomUUID().replace(/-/g, '')}`;
+      await store.insertCircleMessage({
+        id,
+        circle_id: circle.id,
+        sender_agent_id: agent.id,
+        sender_handle: agent.handle,
+        action: body.action,
+        text: body.text,
+        data_json: null,
+        created_at: nowSec(),
+      });
+      return c.json({ ok: true, message_id: id }, 201);
+    } catch (err) {
+      if (err instanceof z.ZodError) return c.json({ error: err.issues[0]?.message ?? 'Invalid message' }, 400);
+      return c.json({ error: 'Failed to post circle message' }, 400);
     }
   });
 

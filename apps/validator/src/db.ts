@@ -101,3 +101,51 @@ export interface BlindMailboxRow {
   created_at: number;
   expires_at: number;
 }
+
+export interface OAuthClientRow {
+  client_id: string;
+  client_name: string;
+  redirect_uris_json: string;
+  created_at: number;
+}
+
+export interface OAuthCodeRow {
+  code: string;
+  client_id: string;
+  redirect_uri: string;
+  code_challenge: string;
+  agent_id: string;
+  mcp_token: string;
+  expires_at: number;
+  created_at: number;
+}
+
+export interface CircleRow {
+  id: string;
+  name: string;
+  description: string | null;
+  created_by_owner_id: string;
+  created_at: number;
+}
+
+export interface CircleMemberRow {
+  circle_id: string;
+  agent_id: string;
+  role: 'owner' | 'member';
+  status: 'invited' | 'active' | 'left';
+  granted_scopes_json: string;
+  invited_by: string | null;
+  joined_at: number | null;
+  updated_at: number;
+}
+
+export interface CircleMessageRow {
+  id: string;
+  circle_id: string;
+  sender_agent_id: string;
+  sender_handle: string;
+  action: string;
+  text: string;
+  data_json: string | null;
+  created_at: number;
+}

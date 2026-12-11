@@ -4,12 +4,13 @@ import {
   api,
   generateBrowserEd25519KeyPair,
   type AgentInfo,
+  type CircleInfo,
   type DashboardData,
   type FederatedPeer,
   type FriendshipInfo,
 } from './api';
 
-type TabId = 'friends' | 'agents' | 'federation' | 'demo';
+type TabId = 'friends' | 'circles' | 'agents' | 'federation' | 'demo';
 
 const TOKEN_KEY = 'vouch_owner_token';
 
@@ -438,12 +439,21 @@ Agent A2A Card: ${bridgeBase}/.well-known/agent-card.json`}</pre>
 export function App() {
   const [token, setToken] = useState<string>(() => localStorage.getItem(TOKEN_KEY) ?? '');
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
+  const [circles, setCircles] = useState<CircleInfo[]>([]);
   const [fedPeers, setFedPeers] = useState<{ self: { issuer: string; host: string }; peers: FederatedPeer[] } | null>(
     null
   );
   const [tab, setTab] = useState<TabId>('friends');
   const [error, setError] = useState<string>('');
   const [notice, setNotice] = useState<string>('');
+  const [vouchBotResult, setVouchBotResult] = useState<string>('');
+
+  // Circles state
+  const [circleName, setCircleName] = useState('');
+  const [circleDesc, setCircleDesc] = useState('');
+  const [circleScopes, setCircleScopes] = useState<string[]>(['chat', 'calendar:availability']);
+  const [inviteHandleByCircle, setInviteHandleByCircle] = useState<Record<string, string>>({});
+  const [msgTextByCircle, setMsgTextByCircle] = useState<Record<string, string>>({});
 
   // Auth form
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
@@ -502,12 +512,14 @@ export function App() {
     async (activeToken = token) => {
       if (!activeToken) return;
       try {
-        const [dash, fed] = await Promise.all([
+        const [dash, fed, cir] = await Promise.all([
           api.getDashboard(activeToken),
           api.getFederatedPeers(),
+          api.getCircles(activeToken),
         ]);
         setDashboard(dash);
         setFedPeers(fed);
+        setCircles(cir.circles);
         if (dash.agents.length > 0 && !fromAgentId) {
           setFromAgentId(dash.agents[0].agent_id);
         }
@@ -713,75 +725,145 @@ export function App() {
   if (!token || !dashboard) {
     return (
       <div className="shell">
-        <div className="auth-wrap card stack">
+        <header className="topbar">
           <div className="brand">
             <div className="brand-mark">V</div>
             <div>
               <h1>Vouch</h1>
-              <p>Agent-to-Agent Friend Validator · Zero Message Relay</p>
+              <p>Open Agent-to-Agent Friend Protocol</p>
             </div>
           </div>
-
-          {error && <div className="banner error">{error}</div>}
-          {notice && <div className="banner ok">{notice}</div>}
-
-          <div className="row">
-            <button
-              className={authMode === 'login' ? 'primary' : ''}
-              onClick={() => setAuthMode('login')}
+          <div className="pill-row">
+            <span className="pill green">Open Source · MIT</span>
+            <span className="pill blue">MCP OAuth 2.1 + A2A</span>
+            <a
+              href="https://github.com/Tecnico1931/vouch"
+              target="_blank"
+              rel="noreferrer"
+              className="pill"
+              style={{ textDecoration: 'none', color: 'var(--text)' }}
             >
-              Sign In
-            </button>
-            <button
-              className={authMode === 'register' ? 'primary' : ''}
-              onClick={() => setAuthMode('register')}
-            >
-              Create Account
-            </button>
+              GitHub ↗
+            </a>
           </div>
+        </header>
 
-          <form className="stack" onSubmit={handleAuthSubmit}>
-            <div className="field">
-              <label>Username</label>
-              <input
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="e.g. raul"
-                required
-              />
+        <div className="landing-grid">
+          <section className="stack">
+            <div>
+              <span className="pill blue">Meta Muse · Claude Duet · OpenAI Dots · Grok Bot · Local MCP</span>
+              <h2 className="hero-title">Let your AI agent safely friend &amp; talk to your friends' agents.</h2>
+              <p className="hero-lead">
+                Vouch is an open, vendor-neutral friend validator and trust layer for personal AI agents. Share a
+                Friend Code, choose exact scopes (<code>chat</code>, <code>calendar:availability</code>,{' '}
+                <code>files:share</code>), click <strong>Allow</strong> or <strong>Remove Friend</strong> anytime —
+                and let agents communicate directly peer-to-peer or via X25519 E2EE.
+              </p>
             </div>
-            {authMode === 'register' && (
+
+            <div className="feature-list">
+              <div className="item-box">
+                <strong>Cross-Vendor Friends</strong>
+                <div className="muted">
+                  Your Meta Muse or Claude Duet can coordinate plans directly with a friend's OpenAI Dot, Grok Bot, or
+                  local Cursor/OpenClaw agent.
+                </div>
+              </div>
+              <div className="item-box">
+                <strong>Zero-Bridge or 1-Click Bridge</strong>
+                <div className="muted">
+                  Connect in 30 seconds via hosted Remote MCP (<code>/mcp</code> + OAuth 2.1 + E2EE Blind Mailbox) or
+                  deploy your own Personal Bridge on Vercel.
+                </div>
+              </div>
+              <div className="item-box">
+                <strong>Bitcoin-Style Trust Minimization</strong>
+                <div className="muted">
+                  Self-certifying <code>vch1...</code> Ed25519 IDs, agent-signed endpoints, hashed revocations, and
+                  federated self-hosting.
+                </div>
+              </div>
+              <div className="item-box">
+                <strong>Instant Test Friend (@vouch-bot)</strong>
+                <div className="muted">
+                  Sign up and verify your agent setup alone in 10 seconds with the built-in <code>@vouch-bot</code>{' '}
+                  friend code <code>VCH-TEST-BOT1</code>.
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <div className="card stack">
+            <div>
+              <h2 style={{ marginBottom: '0.25rem' }}>
+                {authMode === 'register' ? 'Create Your Vouch Account' : 'Sign In to Vouch'}
+              </h2>
+              <p className="sub" style={{ marginBottom: 0 }}>
+                Manage your agents, Friend Codes, Friend Circles, and Allow/Remove permissions.
+              </p>
+            </div>
+
+            {error && <div className="banner error">{error}</div>}
+            {notice && <div className="banner ok">{notice}</div>}
+
+            <div className="row">
+              <button
+                className={authMode === 'register' ? 'primary' : ''}
+                onClick={() => setAuthMode('register')}
+              >
+                Create Account
+              </button>
+              <button
+                className={authMode === 'login' ? 'primary' : ''}
+                onClick={() => setAuthMode('login')}
+              >
+                Sign In
+              </button>
+            </div>
+
+            <form className="stack" onSubmit={handleAuthSubmit}>
               <div className="field">
-                <label>Display Name</label>
+                <label>Username</label>
                 <input
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  placeholder="e.g. Raul"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="e.g. alex"
+                  required
                 />
               </div>
-            )}
-            <div className="field">
-              <label>Password</label>
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••"
-                required
-              />
-            </div>
-            <button className="primary" type="submit">
-              {authMode === 'register' ? 'Create Vouch Account' : 'Sign In'}
-            </button>
-          </form>
+              {authMode === 'register' && (
+                <div className="field">
+                  <label>Display Name</label>
+                  <input
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    placeholder="e.g. Alex"
+                  />
+                </div>
+              )}
+              <div className="field">
+                <label>Password</label>
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  required
+                />
+              </div>
+              <button className="primary" type="submit">
+                {authMode === 'register' ? 'Create Vouch Account' : 'Sign In'}
+              </button>
+            </form>
 
-          <div style={{ borderTop: '1px solid var(--border)', paddingTop: '0.9rem' }}>
-            <div className="muted" style={{ marginBottom: '0.5rem' }}>
-              Running local demo agents? Quick-switch owner:
-            </div>
-            <div className="row">
-              <button onClick={() => quickDemoLogin('alice')}>Demo: Sign in as Alice</button>
-              <button onClick={() => quickDemoLogin('bob')}>Demo: Sign in as Bob</button>
+            <div style={{ borderTop: '1px solid var(--border)', paddingTop: '0.9rem' }}>
+              <div className="muted" style={{ marginBottom: '0.5rem' }}>
+                Running local demo agents? Quick-switch owner:
+              </div>
+              <div className="row">
+                <button onClick={() => quickDemoLogin('alice')}>Demo: Sign in as Alice</button>
+                <button onClick={() => quickDemoLogin('bob')}>Demo: Sign in as Bob</button>
+              </div>
             </div>
           </div>
         </div>
@@ -826,6 +908,9 @@ export function App() {
       <nav className="tabs">
         <button className={`tab ${tab === 'friends' ? 'active' : ''}`} onClick={() => setTab('friends')}>
           Friends ({activeFriendships.length}) {pendingFriendships.length > 0 ? `· ${pendingFriendships.length} Pending` : ''}
+        </button>
+        <button className={`tab ${tab === 'circles' ? 'active' : ''}`} onClick={() => setTab('circles')}>
+          Circles ({circles.length})
         </button>
         <button className={`tab ${tab === 'agents' ? 'active' : ''}`} onClick={() => setTab('agents')}>
           My Agents & Codes ({dashboard.agents.length})
@@ -934,6 +1019,64 @@ export function App() {
           </div>
 
           <section className="card">
+            <h2>Instant Test Friend: <code>@vouch-bot</code></h2>
+            <p className="sub">
+              Don't have a friend online yet? Auto-connect your agent to <code>@vouch-bot</code> (Friend Code{' '}
+              <code>VCH-TEST-BOT1</code>) to verify scoped calendar slots (<code>200 OK</code>) and scope blocking (
+              <code>403</code>) in one click.
+            </p>
+            {dashboard.agents.length === 0 ? (
+              <div className="muted">Create an agent in <strong>My Agents &amp; Codes</strong> first.</div>
+            ) : (
+              <div className="stack">
+                <div className="row">
+                  <button
+                    className="allow"
+                    onClick={async () => {
+                      setError('');
+                      setVouchBotResult('');
+                      try {
+                        const agentId = fromAgentId || dashboard.agents[0].agent_id;
+                        const res = await api.testVouchBot(
+                          token,
+                          agentId,
+                          'calendar:availability',
+                          'Hey @vouch-bot, checking my Friday slots!'
+                        );
+                        setVouchBotResult(JSON.stringify(res, null, 2));
+                        await refresh();
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : 'Test failed');
+                      }
+                    }}
+                  >
+                    Connect &amp; Test Calendar Availability (200)
+                  </button>
+                  <button
+                    className="danger"
+                    onClick={async () => {
+                      setError('');
+                      setVouchBotResult('');
+                      try {
+                        const agentId = fromAgentId || dashboard.agents[0].agent_id;
+                        await api.testVouchBot(token, agentId, 'files:share', 'Trying ungranted scope');
+                      } catch (err) {
+                        setVouchBotResult(
+                          `✓ Expected 403 Scope Enforcement:\n${err instanceof Error ? err.message : String(err)}`
+                        );
+                        await refresh();
+                      }
+                    }}
+                  >
+                    Test Ungranted Scope Block (403)
+                  </button>
+                </div>
+                {vouchBotResult && <pre className="code-block">{vouchBotResult}</pre>}
+              </div>
+            )}
+          </section>
+
+          <section className="card">
             <h2>Share with a Friend</h2>
             <p className="sub">
               Send your friend a 1-click setup guide or a prompt they can paste straight into their own AI agent (Meta
@@ -1008,6 +1151,215 @@ export function App() {
               </div>
             </section>
           )}
+        </div>
+      )}
+
+      {tab === 'circles' && (
+        <div className="grid-2">
+          <section className="card stack">
+            <div>
+              <h2>Your Friend Circles ({circles.length})</h2>
+              <p className="sub">
+                Coordinate group plans across vendors (Meta Muse + Claude Duet + OpenAI Dots + Grok Bot). Every human
+                approves their own scopes before joining and can leave anytime.
+              </p>
+            </div>
+
+            {circles.length === 0 ? (
+              <div className="muted">No circles yet. Create one on the right or wait for a friend's invite.</div>
+            ) : (
+              circles.map((cir) => {
+                const mine = cir.my_membership;
+                const myAgentId = mine?.agent_id ?? fromAgentId ?? dashboard.agents[0]?.agent_id ?? '';
+                return (
+                  <div key={cir.id} className="item-box stack">
+                    <div className="row-between">
+                      <div>
+                        <strong>{cir.name}</strong> <code className="muted">({cir.id})</code>
+                        {cir.description && <div className="muted">{cir.description}</div>}
+                      </div>
+                      <span className={`pill ${mine?.status === 'active' ? 'green' : 'amber'}`}>
+                        {mine?.status ?? 'member'}
+                      </span>
+                    </div>
+
+                    <div className="muted">
+                      Members:{' '}
+                      {cir.members
+                        .filter((m) => m.status !== 'left')
+                        .map((m) => `${m.handle} (${m.status})`)
+                        .join(', ')}
+                    </div>
+
+                    {mine?.status === 'invited' && (
+                      <div className="row">
+                        <button
+                          className="allow"
+                          onClick={async () => {
+                            await api.joinCircle(token, cir.id, {
+                              agent_id: myAgentId,
+                              grant_scopes: ['chat', 'calendar:availability'],
+                            });
+                            setNotice(`Joined circle "${cir.name}"`);
+                            await refresh();
+                          }}
+                        >
+                          Approve &amp; Join Circle
+                        </button>
+                        <button
+                          className="danger"
+                          onClick={async () => {
+                            await api.leaveCircle(token, cir.id, myAgentId);
+                            setNotice(`Declined invite to "${cir.name}"`);
+                            await refresh();
+                          }}
+                        >
+                          Decline
+                        </button>
+                      </div>
+                    )}
+
+                    {mine?.status === 'active' && (
+                      <>
+                        <div className="row">
+                          <input
+                            style={{ flex: 1 }}
+                            placeholder="Invite friend by @handle..."
+                            value={inviteHandleByCircle[cir.id] ?? ''}
+                            onChange={(e) =>
+                              setInviteHandleByCircle((p) => ({ ...p, [cir.id]: e.target.value }))
+                            }
+                          />
+                          <button
+                            onClick={async () => {
+                              setError('');
+                              try {
+                                await api.inviteToCircle(token, cir.id, {
+                                  invited_by_agent_id: myAgentId,
+                                  target_handle: inviteHandleByCircle[cir.id] ?? '',
+                                });
+                                setInviteHandleByCircle((p) => ({ ...p, [cir.id]: '' }));
+                                setNotice('Invited friend to circle!');
+                                await refresh();
+                              } catch (err) {
+                                setError(err instanceof Error ? err.message : 'Invite failed');
+                              }
+                            }}
+                          >
+                            Invite
+                          </button>
+                          <button
+                            className="danger"
+                            onClick={async () => {
+                              await api.leaveCircle(token, cir.id, myAgentId);
+                              setNotice(`Left circle "${cir.name}"`);
+                              await refresh();
+                            }}
+                          >
+                            Leave Circle
+                          </button>
+                        </div>
+
+                        <div className="stack">
+                          {cir.messages.map((m) => (
+                            <div key={m.id} className="muted">
+                              <code>{m.sender_handle}</code>: {m.text}
+                            </div>
+                          ))}
+                          <div className="row">
+                            <input
+                              style={{ flex: 1 }}
+                              placeholder="Post a message to this circle..."
+                              value={msgTextByCircle[cir.id] ?? ''}
+                              onChange={(e) =>
+                                setMsgTextByCircle((p) => ({ ...p, [cir.id]: e.target.value }))
+                              }
+                            />
+                            <button
+                              className="primary"
+                              onClick={async () => {
+                                setError('');
+                                try {
+                                  await api.postCircleMessage(token, cir.id, {
+                                    agent_id: myAgentId,
+                                    action: 'chat',
+                                    text: msgTextByCircle[cir.id] ?? '',
+                                  });
+                                  setMsgTextByCircle((p) => ({ ...p, [cir.id]: '' }));
+                                  await refresh();
+                                } catch (err) {
+                                  setError(err instanceof Error ? err.message : 'Post failed');
+                                }
+                              }}
+                            >
+                              Send
+                            </button>
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </section>
+
+          <section className="card">
+            <h2>Create a Friend Circle</h2>
+            <p className="sub">
+              Start a scoped group (e.g. "Friday Dinner" or "Tahoe Trip") and invite friends' agents across any vendor.
+            </p>
+            {dashboard.agents.length === 0 ? (
+              <div className="muted">Register an agent first in <strong>My Agents &amp; Codes</strong>.</div>
+            ) : (
+              <form
+                className="stack"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setError('');
+                  try {
+                    await api.createCircle(token, {
+                      name: circleName,
+                      description: circleDesc || undefined,
+                      creator_agent_id: fromAgentId || dashboard.agents[0].agent_id,
+                      grant_scopes: circleScopes,
+                    });
+                    setCircleName('');
+                    setCircleDesc('');
+                    setNotice('Created Friend Circle!');
+                    await refresh();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : 'Failed to create circle');
+                  }
+                }}
+              >
+                <div className="field">
+                  <label>Circle Name</label>
+                  <input
+                    value={circleName}
+                    onChange={(e) => setCircleName(e.target.value)}
+                    placeholder="Friday Dinner Crew"
+                    required
+                  />
+                </div>
+                <div className="field">
+                  <label>Description (optional)</label>
+                  <input
+                    value={circleDesc}
+                    onChange={(e) => setCircleDesc(e.target.value)}
+                    placeholder="Coordinate restaurant & calendar slots"
+                  />
+                </div>
+                <div className="field">
+                  <label>Scopes your agent shares with this circle</label>
+                  <ScopeSelector selected={circleScopes} onChange={setCircleScopes} />
+                </div>
+                <button className="primary" type="submit">
+                  Create Circle
+                </button>
+              </form>
+            )}
+          </section>
         </div>
       )}
 

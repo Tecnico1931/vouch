@@ -14,6 +14,7 @@
   },
   "rewrites": [
     { "source": "/v1/(.*)", "destination": { "service": "validator" } },
+    { "source": "/oauth/(.*)", "destination": { "service": "validator" } },
     { "source": "/mcp", "destination": { "service": "validator" } },
     { "source": "/.well-known/(.*)", "destination": { "service": "validator" } },
     { "source": "/health", "destination": { "service": "validator" } },

@@ -13,6 +13,7 @@ const { app, store } = await createValidatorApp({
   dbPath: DATABASE_URL ? undefined : DB_PATH,
   issuer: ISSUER,
   signingPrivateJwkJson: process.env.VOUCH_SIGNING_PRIVATE_JWK,
+  masterKey: process.env.VOUCH_MASTER_KEY,
 });
 
 serve(
