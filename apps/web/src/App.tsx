@@ -561,6 +561,10 @@ export function App() {
   const [domainInputByAgent, setDomainInputByAgent] = useState<Record<string, string>>({});
   const [verifyingDomain, setVerifyingDomain] = useState(false);
   const [copiedTxtAgentId, setCopiedTxtAgentId] = useState<string>('');
+  const [editHandleAgentId, setEditHandleAgentId] = useState<string>('');
+  const [editHandleValue, setEditHandleValue] = useState<string>('');
+  const [editDisplayNameValue, setEditDisplayNameValue] = useState<string>('');
+  const [savingHandle, setSavingHandle] = useState(false);
 
   useEffect(() => {
     if (initialParams.get('register_handle') || initialParams.get('register_jwk')) {
@@ -1643,6 +1647,7 @@ export function App() {
                 const codes = dashboard.friend_codes.filter((fc) => fc.agent_id === a.agent_id);
                 const isExpanded = expandedAgentId === a.agent_id;
                 const isVerifyingDomain = verifyDomainAgentId === a.agent_id;
+                const isEditingHandle = editHandleAgentId === a.agent_id;
                 const domainDraft = domainInputByAgent[a.agent_id] ?? a.verified_domain ?? '';
                 const cleanDomain = normalizeDomainInput(domainDraft);
                 const txtHost = `_vouch.${cleanDomain || 'raul.bot'}`;
@@ -1667,6 +1672,19 @@ export function App() {
                       </div>
                       <div className="row">
                         <button onClick={() => handleCreateFriendCode(a.agent_id)}>New Friend Code</button>
+                        <button
+                          onClick={() => {
+                            if (isEditingHandle) {
+                              setEditHandleAgentId('');
+                            } else {
+                              setEditHandleAgentId(a.agent_id);
+                              setEditHandleValue(a.handle);
+                              setEditDisplayNameValue(a.display_name);
+                            }
+                          }}
+                        >
+                          {isEditingHandle ? 'Cancel Edit' : 'Edit Handle'}
+                        </button>
                         <button
                           onClick={() => {
                             if (isVerifyingDomain) {
@@ -1727,6 +1745,77 @@ export function App() {
                         </button>
                       </div>
                     </div>
+
+                    {isEditingHandle && (
+                      <form
+                        className="item-box stack"
+                        style={{
+                          background: 'rgba(9, 12, 17, 0.72)',
+                          borderColor: 'rgba(56, 189, 248, 0.35)',
+                        }}
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          setError('');
+                          setNotice('');
+                          setSavingHandle(true);
+                          try {
+                            const res = await api.updateAgent(token, a.agent_id, {
+                              handle: editHandleValue.trim(),
+                              display_name: editDisplayNameValue.trim() || undefined,
+                            });
+                            setEditHandleAgentId('');
+                            setNotice(
+                              `Updated agent handle to ${res.agent.handle} — all friends, Circles & Friend Codes remain connected.`
+                            );
+                            await refresh();
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : 'Failed to update handle');
+                          } finally {
+                            setSavingHandle(false);
+                          }
+                        }}
+                      >
+                        <div>
+                          <strong>Update Agent Handle &amp; Display Name</strong>
+                          <div className="muted">
+                            Your self-certifying <code>vch1...</code> ID, existing friendships, Circles, and Friend
+                            Codes all stay connected.
+                          </div>
+                        </div>
+                        <div className="row">
+                          <div className="field" style={{ flex: '1 1 180px' }}>
+                            <label>New Handle</label>
+                            <input
+                              value={editHandleValue}
+                              onChange={(e) => setEditHandleValue(e.target.value)}
+                              placeholder="@new-handle"
+                              required
+                            />
+                          </div>
+                          <div className="field" style={{ flex: '1 1 180px' }}>
+                            <label>Display Name</label>
+                            <input
+                              value={editDisplayNameValue}
+                              onChange={(e) => setEditDisplayNameValue(e.target.value)}
+                              placeholder="Display Name"
+                              required
+                            />
+                          </div>
+                        </div>
+                        <div className="row">
+                          <button type="submit" className="primary" disabled={savingHandle}>
+                            {savingHandle ? 'Saving…' : 'Save Handle'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditHandleAgentId('')}
+                            disabled={savingHandle}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </form>
+                    )}
 
                     {isVerifyingDomain && (
                       <div

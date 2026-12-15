@@ -61,6 +61,10 @@ export interface ValidatorStore {
     updated_at: number;
   }): Promise<void>;
   updateAgentVerifiedDomain(agentId: string, domain: string | null, updatedAt: number): Promise<void>;
+  updateAgentProfile(
+    agentId: string,
+    params: { handle: string; display_name: string; updated_at: number }
+  ): Promise<void>;
   deleteAgent(id: string): Promise<void>;
 
   // Friend Codes
@@ -525,6 +529,15 @@ export class SqliteValidatorStore implements ValidatorStore {
     this.db
       .prepare('UPDATE agents SET verified_domain = ?, updated_at = ? WHERE id = ?')
       .run(domain, updatedAt, agentId);
+  }
+
+  async updateAgentProfile(
+    agentId: string,
+    params: { handle: string; display_name: string; updated_at: number }
+  ) {
+    this.db
+      .prepare('UPDATE agents SET handle = ?, display_name = ?, updated_at = ? WHERE id = ?')
+      .run(params.handle, params.display_name, params.updated_at, agentId);
   }
 
   async deleteAgent(id: string) {
@@ -1382,6 +1395,17 @@ export class NeonValidatorStore implements ValidatorStore {
     await this.getSql()`
       UPDATE agents
       SET verified_domain = ${domain}, updated_at = ${updatedAt}
+      WHERE id = ${agentId}
+    `;
+  }
+
+  async updateAgentProfile(
+    agentId: string,
+    params: { handle: string; display_name: string; updated_at: number }
+  ) {
+    await this.getSql()`
+      UPDATE agents
+      SET handle = ${params.handle}, display_name = ${params.display_name}, updated_at = ${params.updated_at}
       WHERE id = ${agentId}
     `;
   }

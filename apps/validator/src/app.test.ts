@@ -817,4 +817,76 @@ describe('@vouch/validator control plane', () => {
     ).json()) as { passkeys: unknown[] };
     expect(listEmpty.passkeys).toHaveLength(0);
   });
+
+  it('allows an owner to update their agent handle and display name while preventing duplicates', async () => {
+    ctx = await createValidatorApp({ dbPath: ':memory:', issuer: 'http://localhost:4000' });
+    const { app } = ctx;
+
+    const r1 = await app.request('http://localhost:4000/v1/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'owner_one', password: 'secret', display_name: 'Owner One' }),
+    });
+    const u1 = (await r1.json()) as { token: string };
+
+    const r2 = await app.request('http://localhost:4000/v1/auth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'owner_two', password: 'secret', display_name: 'Owner Two' }),
+    });
+    const u2 = (await r2.json()) as { token: string };
+
+    const a1Res = await app.request('http://localhost:4000/v1/owner/agents/instant', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${u1.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ handle: '@old-handle', display_name: 'Old Name' }),
+    });
+    expect(a1Res.status).toBe(201);
+    const a1 = (await a1Res.json()) as { agent: { agent_id: string; handle: string } };
+
+    const a2Res = await app.request('http://localhost:4000/v1/owner/agents/instant', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${u2.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ handle: '@taken-handle', display_name: 'Taken Name' }),
+    });
+    expect(a2Res.status).toBe(201);
+
+    // Owner updates handle + display name (without leading @, auto-normalized)
+    const patchRes = await app.request(`http://localhost:4000/v1/owner/agents/${a1.agent.agent_id}`, {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${u1.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ handle: 'New-Handle', display_name: 'Fresh Name' }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patched = (await patchRes.json()) as {
+      ok: boolean;
+      agent: { agent_id: string; handle: string; display_name: string };
+    };
+    expect(patched.ok).toBe(true);
+    expect(patched.agent.agent_id).toBe(a1.agent.agent_id);
+    expect(patched.agent.handle).toBe('@new-handle');
+    expect(patched.agent.display_name).toBe('Fresh Name');
+
+    // Public lookup resolves by new handle and no longer by old handle
+    const byNew = await app.request('http://localhost:4000/v1/agents/lookup?handle=@new-handle');
+    expect(byNew.status).toBe(200);
+    const byOld = await app.request('http://localhost:4000/v1/agents/lookup?handle=@old-handle');
+    expect(byOld.status).toBe(404);
+
+    // Duplicate handle rejected with 409
+    const conflictRes = await app.request(`http://localhost:4000/v1/owner/agents/${a1.agent.agent_id}`, {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${u1.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ handle: '@taken-handle' }),
+    });
+    expect(conflictRes.status).toBe(409);
+
+    // Non-owner cannot rename someone else's agent
+    const forbiddenRes = await app.request(`http://localhost:4000/v1/owner/agents/${a1.agent.agent_id}`, {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${u2.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ handle: '@hijack' }),
+    });
+    expect(forbiddenRes.status).toBe(404);
+  });
 });

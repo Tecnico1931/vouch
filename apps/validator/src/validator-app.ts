@@ -1535,7 +1535,8 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
     const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
     if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
 
-    const agent = await store.getAgentById(c.req.param('id'));
+    const agentId = c.req.param('id');
+    const agent = agentId ? await store.getAgentById(agentId) : undefined;
     if (!agent || agent.owner_id !== owner.id) {
       return c.json({ error: 'Owned agent not found' }, 404);
     }
@@ -1563,7 +1564,8 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
     const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
     if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
 
-    const agent = await store.getAgentById(c.req.param('id'));
+    const agentId = c.req.param('id');
+    const agent = agentId ? await store.getAgentById(agentId) : undefined;
     if (!agent || agent.owner_id !== owner.id) {
       return c.json({ error: 'Owned agent not found' }, 404);
     }
@@ -1626,12 +1628,77 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
     }
   });
 
+  const UpdateAgentProfileSchema = z
+    .object({
+      handle: HandleSchema.optional(),
+      display_name: z.string().trim().min(1).max(64).optional(),
+    })
+    .refine((d) => d.handle !== undefined || d.display_name !== undefined, {
+      message: 'Provide handle or display_name to update',
+    });
+
+  async function handleUpdateAgentProfile(c: import('hono').Context) {
+    const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
+    if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
+
+    const agentId = c.req.param('id');
+    const agent = agentId ? await store.getAgentById(agentId) : undefined;
+    if (!agent || agent.owner_id !== owner.id) {
+      return c.json({ error: 'Owned agent not found' }, 404);
+    }
+
+    try {
+      const body = UpdateAgentProfileSchema.parse(await c.req.json());
+      const nextHandle = body.handle ?? agent.handle;
+      const nextDisplayName = body.display_name ?? agent.display_name;
+
+      if (nextHandle !== agent.handle) {
+        if (nextHandle === VOUCH_BOT_HANDLE) {
+          return c.json({ error: `Handle ${VOUCH_BOT_HANDLE} is reserved` }, 409);
+        }
+        const existing = await store.getAgentByHandle(nextHandle);
+        if (existing && existing.id !== agent.id) {
+          return c.json({ error: `Handle ${nextHandle} is already taken` }, 409);
+        }
+      }
+
+      const now = nowSec();
+      await store.updateAgentProfile(agent.id, {
+        handle: nextHandle,
+        display_name: nextDisplayName,
+        updated_at: now,
+      });
+
+      await logAudit('agent_handle_updated', owner.id, null, {
+        agent_id: agent.id,
+        previous_handle: agent.handle,
+        handle: nextHandle,
+        display_name: nextDisplayName,
+      });
+
+      const updated = (await store.getAgentById(agent.id))!;
+      return c.json({
+        ok: true,
+        agent: serializeAgentPublic(updated, true),
+      });
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return c.json({ error: err.issues[0]?.message ?? 'Invalid handle' }, 400);
+      }
+      return c.json({ error: err instanceof Error ? err.message : 'Failed to update handle' }, 400);
+    }
+  }
+
+  app.patch('/v1/owner/agents/:id', handleUpdateAgentProfile);
+  app.patch('/v1/owner/agents/:id/handle', handleUpdateAgentProfile);
+
   // Issue #1: 1-click connect & test with built-in @vouch-bot
   app.post('/v1/owner/agents/:id/test-vouch-bot', async (c) => {
     const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
     if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
 
-    const agent = await store.getAgentById(c.req.param('id'));
+    const agentId = c.req.param('id');
+    const agent = agentId ? await store.getAgentById(agentId) : undefined;
     if (!agent || agent.owner_id !== owner.id) {
       return c.json({ error: 'Owned agent not found' }, 404);
     }
@@ -1755,7 +1822,8 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
     const owner = await getOwnerFromAuthHeader(c.req.header('Authorization'));
     if (!owner) return c.json({ error: 'Owner authentication required' }, 401);
 
-    const agent = await store.getAgentById(c.req.param('id'));
+    const agentId = c.req.param('id');
+    const agent = agentId ? await store.getAgentById(agentId) : undefined;
     if (!agent || agent.owner_id !== owner.id) {
       return c.json({ error: 'Owned agent not found' }, 404);
     }

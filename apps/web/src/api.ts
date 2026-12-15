@@ -225,6 +225,17 @@ export const api = {
       token,
     }),
 
+  updateAgent: (
+    token: string,
+    agentId: string,
+    payload: { handle?: string; display_name?: string }
+  ) =>
+    req<{ ok: boolean; agent: AgentInfo }>(`/v1/owner/agents/${encodeURIComponent(agentId)}`, {
+      method: 'PATCH',
+      token,
+      body: payload,
+    }),
+
   verifyAgentDomain: (token: string, agentId: string, domain: string) =>
     req<{
       ok: boolean;
