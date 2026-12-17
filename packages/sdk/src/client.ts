@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import {
@@ -6,6 +7,7 @@ import {
   deriveAgentIdentity,
   extractPublicJwk,
   generateAgentKeyPair,
+  sealForPeer,
   signAgentAuthProof,
   signEndpointRecord,
   signPopProof,
@@ -14,8 +16,104 @@ import {
   type CircleP2PPacket,
   type Ed25519PrivateJwk,
   type Ed25519PublicJwk,
+  type E2eeEnvelope,
   type TransportType,
+  type X25519PublicJwk,
 } from '@vouch/protocol';
+
+/**
+ * How a message reached the peer:
+ * - `direct`: POSTed straight to the peer's own bridge endpoint; no validator relay.
+ * - `e2ee-blind-mailbox`: sealed to the peer's X25519 key and dropped at the
+ *   validator's blind mailbox (`POST .../v1/mailbox/drop`) because the peer is
+ *   a zero-bridge agent whose endpoint_url is `.../v1/mailbox`. The validator
+ *   stores ciphertext only and cannot read the payload.
+ */
+export type DeliveryMode = 'direct' | 'e2ee-blind-mailbox';
+
+/** Structured, non-throwing delivery failure attached to send results. */
+export interface SendError {
+  code:
+    | 'missing_enc_public_key'
+    | 'invalid_enc_public_key'
+    | 'peer_no_endpoint'
+    | 'peer_http_error'
+    | 'peer_empty_response'
+    | 'peer_unreachable';
+  hint: string;
+  status: number;
+}
+
+export interface SendDirectResult {
+  status: number;
+  ok: boolean;
+  body: unknown;
+  directUrl: string;
+  credential: CachedCredential;
+  /** PoP proof for direct delivery; agent-auth proof for mailbox drops. */
+  proofHeader: string;
+  deliveryMode: DeliveryMode;
+  /** Idempotency/dedupe id carried in the payload copy (and mailbox drop). */
+  messageId?: string;
+  error?: SendError;
+}
+
+/** One member's outcome in a circle fan-out. */
+export interface CircleDelivery {
+  agent_id: string;
+  handle: string;
+  direct_url: string;
+  ok: boolean;
+  status: number;
+  delivery_mode: DeliveryMode;
+  /** True only when this delivery went through the validator blind mailbox. */
+  relayed_through_validator: boolean;
+  message_id: string;
+  peer_response: unknown;
+  error?: string;
+  error_code?: SendError['code'] | 'endpoint_record_mismatch';
+  error_hint?: string;
+}
+
+/** True when an endpoint_url points at a validator blind mailbox (zero-bridge peer). */
+export function isMailboxEndpoint(endpointUrl: string | null | undefined): boolean {
+  if (!endpointUrl) return false;
+  return endpointUrl.replace(/\/$/, '').endsWith('/v1/mailbox');
+}
+
+/** Looser check used only for error hints (e.g. a mailbox URL missing the /v1 prefix). */
+function looksMailboxish(url: string): boolean {
+  return /mailbox/i.test(url);
+}
+
+function generateMessageId(): string {
+  return `msg_${randomUUID()}`;
+}
+
+/**
+ * Reads a response body exactly once. Returns the parsed JSON when possible,
+ * `{ raw }` for non-JSON text, and `null` for an empty body so callers can
+ * distinguish a real ack from an empty/unparseable one.
+ */
+async function readResponseBody(
+  res: Response
+): Promise<{ body: unknown; rawText: string; parseable: boolean }> {
+  const rawText = await res.text().catch(() => '');
+  if (!rawText) return { body: null, rawText, parseable: false };
+  try {
+    return { body: JSON.parse(rawText) as unknown, rawText, parseable: true };
+  } catch {
+    return { body: { raw: rawText }, rawText, parseable: false };
+  }
+}
+
+function bodyErrorMessage(body: unknown): string | undefined {
+  if (body && typeof body === 'object' && 'error' in body) {
+    const err = (body as { error?: unknown }).error;
+    if (typeof err === 'string' && err) return err;
+  }
+  return undefined;
+}
 
 export interface StoredAgentIdentity {
   agentId: string;
@@ -40,6 +138,10 @@ export interface PeerInfo {
   agent_card_url?: string | null;
   endpoint_record_jwt?: string | null;
   transports: string[];
+  /** X25519 public key for sealing blind-mailbox drops; null/absent on older validators. */
+  enc_public_jwk?: X25519PublicJwk | null;
+  delivery_mode?: DeliveryMode;
+  last_seen_at?: number | null;
 }
 
 export interface CachedCredential {
@@ -462,8 +564,86 @@ export class VouchAgentClient {
   }
 
   /**
-   * Sends a cryptographically authenticated request DIRECTLY to the friend agent.
-   * Zero message bytes ever touch the Vouch Validator.
+   * POSTs a sealed envelope to a validator blind mailbox (`<endpoint>/drop`,
+   * i.e. `.../v1/mailbox/drop`) with a signed agent-auth proof — the same auth
+   * pattern as validatorRequest, but returning the raw status/body instead of
+   * throwing so send paths can surface structured errors. Network failures are
+   * reported via `networkError`, never thrown.
+   */
+  private async postMailboxDrop(params: {
+    mailboxEndpointUrl: string;
+    recipientAgentId: string;
+    action: string;
+    envelope: E2eeEnvelope;
+    messageId: string;
+  }): Promise<{
+    dropUrl: string;
+    proofHeader: string;
+    status: number;
+    ok: boolean;
+    body: unknown;
+    parseable: boolean;
+    networkError?: string;
+  }> {
+    const dropUrl = `${params.mailboxEndpointUrl.replace(/\/$/, '')}/drop`;
+    const rawBody = JSON.stringify({
+      recipient_agent_id: params.recipientAgentId,
+      action: params.action,
+      envelope: params.envelope,
+      // Optional on the validator; enables idempotent retries/dedupe.
+      message_id: params.messageId,
+    });
+    const proofHeader = await signAgentAuthProof({
+      privateJwk: this.privateJwk,
+      method: 'POST',
+      url: dropUrl,
+      body: rawBody,
+    });
+
+    try {
+      const res = await this.fetchFn(dropUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          [VOUCH_HEADERS.AGENT_ID]: this.agentId,
+          [VOUCH_HEADERS.AGENT_AUTH]: proofHeader,
+        },
+        body: rawBody,
+      });
+      const { body, parseable } = await readResponseBody(res);
+      return { dropUrl, proofHeader, status: res.status, ok: res.ok, body, parseable };
+    } catch (err) {
+      return {
+        dropUrl,
+        proofHeader,
+        status: 0,
+        ok: false,
+        body: null,
+        parseable: false,
+        networkError: err instanceof Error ? err.message : 'Mailbox unreachable',
+      };
+    }
+  }
+
+  /**
+   * Sends a cryptographically authenticated request to the friend agent.
+   *
+   * Direct peers (their own bridge endpoint): POSTed straight to the peer with
+   * a friendship credential + PoP proof; zero message bytes touch the validator.
+   *
+   * Zero-bridge peers (endpoint_url ends with `/v1/mailbox`, and not A2A): the
+   * payload is sealed to the peer's `enc_public_jwk` (X25519 + AES-256-GCM via
+   * sealForPeer) and dropped at `.../v1/mailbox/drop`; the validator stores
+   * ciphertext only. `deliveryMode` in the result says which path was taken.
+   *
+   * Delivery failures (non-2xx, empty/unparseable body, network error, missing
+   * encryption key) are returned as `{ ok: false, error: { code, hint, status } }`
+   * rather than thrown, so callers that don't catch (e.g. the bridge) still get
+   * a structured result. Credential issuance failures still throw.
+   *
+   * A `message_id` (`msg_<uuid>` unless opts.messageId / payload.message_id is
+   * given) is added to a copy of the payload on both paths so receivers can
+   * dedupe retries; the caller's payload object is never mutated.
    */
   async sendDirect(
     peerHandleOrId: string,
@@ -474,21 +654,182 @@ export class VouchAgentClient {
       validatorUrl?: string;
       forceRefreshCredential?: boolean;
       directUrlOverride?: string;
+      messageId?: string;
     }
-  ): Promise<{
-    status: number;
-    ok: boolean;
-    body: unknown;
-    directUrl: string;
-    credential: CachedCredential;
-    proofHeader: string;
-  }> {
-    const cred = await this.getFriendshipCredential(peerHandleOrId, {
+  ): Promise<SendDirectResult> {
+    let cred = await this.getFriendshipCredential(peerHandleOrId, {
       validatorUrl: opts?.validatorUrl,
       forceRefresh: opts?.forceRefreshCredential,
     });
 
-    const baseUrl = (opts?.directUrlOverride ?? cred.peer.endpoint_url).replace(/\/$/, '');
+    const messageId =
+      opts?.messageId ??
+      (typeof payload.message_id === 'string' && payload.message_id ? payload.message_id : generateMessageId());
+    const payloadWithId: Record<string, unknown> = { ...payload, message_id: messageId };
+
+    let baseUrl = (opts?.directUrlOverride ?? cred.peer.endpoint_url ?? '').replace(/\/$/, '');
+    if (!baseUrl) {
+      return {
+        status: 0,
+        ok: false,
+        body: null,
+        directUrl: '',
+        credential: cred,
+        proofHeader: '',
+        deliveryMode: 'direct',
+        messageId,
+        error: {
+          code: 'peer_no_endpoint',
+          hint: `${cred.peer.handle} has no endpoint_url on record; ask them to register a bridge endpoint or enable the zero-bridge mailbox.`,
+          status: 0,
+        },
+      };
+    }
+
+    // --- E2EE blind-mailbox delivery for zero-bridge peers -----------------
+    if (!opts?.a2a && isMailboxEndpoint(baseUrl)) {
+      if (!cred.peer.enc_public_jwk && !opts?.forceRefreshCredential) {
+        // The cached credential may predate the validator exposing enc keys;
+        // force-refresh once before giving up. (Skipped when this call already
+        // force-refreshed — that response is as fresh as it gets.)
+        try {
+          cred = await this.getFriendshipCredential(peerHandleOrId, {
+            validatorUrl: opts?.validatorUrl,
+            forceRefresh: true,
+          });
+          if (!opts?.directUrlOverride) {
+            baseUrl = (cred.peer.endpoint_url ?? '').replace(/\/$/, '');
+          }
+        } catch {
+          // Keep the original credential; the missing-key error below is the
+          // actionable result either way.
+        }
+      }
+
+      // A refresh may reveal the peer now has a real bridge endpoint; fall
+      // through to direct delivery in that case.
+      if (isMailboxEndpoint(baseUrl)) {
+        const dropUrl = `${baseUrl}/drop`;
+        const encPublicJwk = cred.peer.enc_public_jwk;
+        if (!encPublicJwk) {
+          return {
+            status: 0,
+            ok: false,
+            body: null,
+            directUrl: dropUrl,
+            credential: cred,
+            proofHeader: '',
+            deliveryMode: 'e2ee-blind-mailbox',
+            messageId,
+            error: {
+              code: 'missing_enc_public_key',
+              hint: `${cred.peer.handle} is a zero-bridge (mailbox) peer but the validator did not provide an enc_public_jwk to seal the message to. The peer's validator likely needs upgrading to a version that publishes enc_public_jwk in credential issuance.`,
+              status: 0,
+            },
+          };
+        }
+
+        const action = typeof payload.action === 'string' && payload.action ? payload.action : 'chat';
+        let envelope: E2eeEnvelope;
+        try {
+          envelope = sealForPeer({
+            plaintext: JSON.stringify(payloadWithId),
+            recipientEncPublicJwk: encPublicJwk,
+            senderAgentId: this.agentId,
+            recipientAgentId: cred.peer.agent_id,
+          });
+        } catch (err) {
+          return {
+            status: 0,
+            ok: false,
+            body: null,
+            directUrl: dropUrl,
+            credential: cred,
+            proofHeader: '',
+            deliveryMode: 'e2ee-blind-mailbox',
+            messageId,
+            error: {
+              code: 'invalid_enc_public_key',
+              hint: `Could not seal message to ${cred.peer.handle}'s enc_public_jwk (${err instanceof Error ? err.message : 'invalid key'}). The peer may need to re-register its encryption key.`,
+              status: 0,
+            },
+          };
+        }
+
+        const drop = await this.postMailboxDrop({
+          mailboxEndpointUrl: baseUrl,
+          recipientAgentId: cred.peer.agent_id,
+          action,
+          envelope,
+          messageId,
+        });
+
+        if (drop.networkError) {
+          return {
+            status: 0,
+            ok: false,
+            body: null,
+            directUrl: drop.dropUrl,
+            credential: cred,
+            proofHeader: drop.proofHeader,
+            deliveryMode: 'e2ee-blind-mailbox',
+            messageId,
+            error: {
+              code: 'peer_unreachable',
+              hint: `Blind mailbox at ${drop.dropUrl} could not be reached (${drop.networkError}). Retry later; the same message_id makes the retry idempotent.`,
+              status: 0,
+            },
+          };
+        }
+        if (!drop.ok) {
+          const detail = bodyErrorMessage(drop.body);
+          return {
+            status: drop.status,
+            ok: false,
+            body: drop.body,
+            directUrl: drop.dropUrl,
+            credential: cred,
+            proofHeader: drop.proofHeader,
+            deliveryMode: 'e2ee-blind-mailbox',
+            messageId,
+            error: {
+              code: 'peer_http_error',
+              hint: `Blind mailbox drop for ${cred.peer.handle} failed with HTTP ${drop.status}${detail ? `: ${detail}` : ''}. Check that the "${action}" scope is granted and the friendship is still active.`,
+              status: drop.status,
+            },
+          };
+        }
+        if (!drop.parseable) {
+          return {
+            status: drop.status,
+            ok: false,
+            body: drop.body,
+            directUrl: drop.dropUrl,
+            credential: cred,
+            proofHeader: drop.proofHeader,
+            deliveryMode: 'e2ee-blind-mailbox',
+            messageId,
+            error: {
+              code: 'peer_empty_response',
+              hint: `Blind mailbox at ${drop.dropUrl} returned HTTP ${drop.status} with an empty or unparseable body, so delivery could not be confirmed. Retry with the same message_id to dedupe.`,
+              status: drop.status,
+            },
+          };
+        }
+        return {
+          status: drop.status,
+          ok: true,
+          body: drop.body,
+          directUrl: drop.dropUrl,
+          credential: cred,
+          proofHeader: drop.proofHeader,
+          deliveryMode: 'e2ee-blind-mailbox',
+          messageId,
+        };
+      }
+    }
+
+    // --- Direct peer-to-peer delivery --------------------------------------
     const path = opts?.path ?? (opts?.a2a ? '/a2a' : '/vouch/message');
     const directUrl = `${baseUrl}${path}`;
 
@@ -497,9 +838,9 @@ export class VouchAgentClient {
           jsonrpc: '2.0',
           id: `req_${Date.now()}`,
           method: 'message/send',
-          params: payload,
+          params: payloadWithId,
         }
-      : payload;
+      : payloadWithId;
 
     const rawBody = JSON.stringify(wireBody);
     const proofHeader = await signPopProof({
@@ -510,25 +851,86 @@ export class VouchAgentClient {
       credentialJwt: cred.credential,
     });
 
-    const res = await this.fetchFn(directUrl, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        [VOUCH_HEADERS.VERSION]: VOUCH_VERSION,
-        [VOUCH_HEADERS.CREDENTIAL]: cred.credential,
-        [VOUCH_HEADERS.PROOF]: proofHeader,
-      },
-      body: rawBody,
-    });
+    let res: Response;
+    try {
+      res = await this.fetchFn(directUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          [VOUCH_HEADERS.VERSION]: VOUCH_VERSION,
+          [VOUCH_HEADERS.CREDENTIAL]: cred.credential,
+          [VOUCH_HEADERS.PROOF]: proofHeader,
+        },
+        body: rawBody,
+      });
+    } catch (err) {
+      return {
+        status: 0,
+        ok: false,
+        body: null,
+        directUrl,
+        credential: cred,
+        proofHeader,
+        deliveryMode: 'direct',
+        messageId,
+        error: {
+          code: 'peer_unreachable',
+          hint: `${cred.peer.handle}'s endpoint at ${directUrl} could not be reached (${err instanceof Error ? err.message : 'network error'}). Their bridge may be offline; retry later with the same message_id.`,
+          status: 0,
+        },
+      };
+    }
 
-    const body = await res.json().catch(async () => ({ raw: await res.text().catch(() => '') }));
+    const { body, parseable } = await readResponseBody(res);
+
+    if (!res.ok) {
+      const detail = bodyErrorMessage(body);
+      const hint =
+        res.status === 404 && looksMailboxish(baseUrl)
+          ? `${directUrl} returned 404 and the endpoint looks like a mailbox URL. ${cred.peer.handle} is probably a zero-bridge agent: their endpoint_url should end with /v1/mailbox so the SDK seals the message into the blind mailbox instead of POSTing /vouch/message. Check the endpoint on their validator (it may need upgrading).`
+          : res.status === 404
+            ? `${directUrl} returned 404${detail ? `: ${detail}` : ''}. The peer's bridge may not serve this path, or the peer is a zero-bridge agent whose endpoint_url should end with /v1/mailbox.`
+            : `${directUrl} returned HTTP ${res.status}${detail ? `: ${detail}` : ''}.`;
+      return {
+        status: res.status,
+        ok: false,
+        body,
+        directUrl,
+        credential: cred,
+        proofHeader,
+        deliveryMode: 'direct',
+        messageId,
+        error: { code: 'peer_http_error', hint, status: res.status },
+      };
+    }
+
+    if (!parseable) {
+      return {
+        status: res.status,
+        ok: false,
+        body,
+        directUrl,
+        credential: cred,
+        proofHeader,
+        deliveryMode: 'direct',
+        messageId,
+        error: {
+          code: 'peer_empty_response',
+          hint: `${directUrl} returned HTTP ${res.status} with an empty or unparseable body, so delivery could not be confirmed. The peer bridge may be misconfigured or a proxy swallowed the response.`,
+          status: res.status,
+        },
+      };
+    }
+
     return {
       status: res.status,
-      ok: res.ok,
+      ok: true,
       body,
       directUrl,
       credential: cred,
       proofHeader,
+      deliveryMode: 'direct',
+      messageId,
     };
   }
 
@@ -563,6 +965,9 @@ export class VouchAgentClient {
           role: 'owner' | 'member';
           status: string;
           scopes: string[];
+          enc_public_jwk?: X25519PublicJwk | null;
+          delivery_mode?: DeliveryMode;
+          last_seen_at?: number | null;
         }>;
       }>;
     }>(validatorUrl, `/v1/agents/${encodeURIComponent(this.agentId)}/circles`, { method: 'GET' });
@@ -640,9 +1045,26 @@ export class VouchAgentClient {
 
   /**
    * Sends a Circle packet (chat message, group event proposal, RSVP, or slot confirmation)
-   * DIRECTLY Peer-to-Peer to every other active member's bridge endpoint (`POST /vouch/circle`),
-   * authenticated with a short-lived Validator-signed Circle Credential + per-peer Ed25519 PoP.
-   * ZERO message or event bytes pass through or are stored on the Validator!
+   * to every other active member:
+   * - bridge members: DIRECTLY Peer-to-Peer (`POST /vouch/circle`) with a
+   *   short-lived Validator-signed Circle Credential + per-peer Ed25519 PoP;
+   * - zero-bridge members (endpoint_url ends with `/v1/mailbox`): the packet is
+   *   sealed to the member's `enc_public_jwk` and dropped at
+   *   `.../v1/mailbox/drop`, so the validator stores ciphertext only.
+   *
+   * Mailbox `action` mapping (the validator checks it against granted scopes):
+   * `circle.message` uses the packet's own `action` (default `chat`); group-event
+   * packets use their packet type (e.g. `group_event.propose`, which is
+   * scope-shaped) — unless the member's listed scopes don't include it but do
+   * include `chat`, in which case `chat` is used so delivery isn't rejected on
+   * a scope the member never granted. The sealed packet always keeps its
+   * original type either way.
+   *
+   * Per-delivery `relayed_through_validator` is true only for mailbox drops
+   * actually attempted; top-level `relayed_through_validator` /
+   * `stored_on_validator` (and their `any_*` aliases) are truthful booleans:
+   * relayed = any delivery went via mailbox, stored = any mailbox drop was
+   * accepted (ciphertext stored). Both stay false for all-direct fan-outs.
    */
   async sendCircleDirect(
     circleId: string,
@@ -651,30 +1073,35 @@ export class VouchAgentClient {
   ) {
     const issued = await this.issueCircleCredential(circleId, opts?.validatorUrl ?? this.validatorUrl);
     const rawBody = JSON.stringify(packet);
+    const baseMessageId =
+      packet.type === 'circle.message' ? packet.message_id : `${packet.type}:${packet.event_id}`;
 
-    const deliveries: Array<{
-      agent_id: string;
-      handle: string;
-      direct_url: string;
-      ok: boolean;
-      status: number;
-      relayed_through_validator: false;
-      peer_response: unknown;
-      error?: string;
-    }> = [];
+    const deliveries: CircleDelivery[] = [];
 
     for (const peer of issued.members) {
       if (peer.agent_id === this.agentId) continue;
-      if (!peer.endpoint_url || peer.endpoint_url.endsWith('/v1/mailbox')) {
+
+      const mailbox = isMailboxEndpoint(peer.endpoint_url);
+      const deliveryMode: DeliveryMode = mailbox ? 'e2ee-blind-mailbox' : 'direct';
+      // Unique per recipient so validator-side idempotency keyed on
+      // (sender, message_id) can't dedupe one member's drop against another's.
+      // The sealed packet itself keeps the original message_id for receiver dedupe.
+      const messageId = mailbox ? `${baseMessageId}:${peer.agent_id}` : baseMessageId;
+
+      if (!peer.endpoint_url) {
         deliveries.push({
           agent_id: peer.agent_id,
           handle: peer.handle,
-          direct_url: peer.endpoint_url ?? '',
+          direct_url: '',
           ok: false,
           status: 0,
+          delivery_mode: peer.delivery_mode ?? 'direct',
           relayed_through_validator: false,
+          message_id: messageId,
           peer_response: null,
           error: `${peer.handle} has no direct Personal Bridge endpoint configured`,
+          error_code: 'peer_no_endpoint',
+          error_hint: `${peer.handle} has no endpoint_url on record; ask them to register a bridge endpoint or enable the zero-bridge mailbox.`,
         });
         continue;
       }
@@ -692,12 +1119,137 @@ export class VouchAgentClient {
             direct_url: peer.endpoint_url,
             ok: false,
             status: 0,
+            delivery_mode: deliveryMode,
             relayed_through_validator: false,
+            message_id: messageId,
             peer_response: null,
             error: `Endpoint record mismatch for ${peer.handle}`,
+            error_code: 'endpoint_record_mismatch',
+            error_hint: `The validator's endpoint_url for ${peer.handle} disagrees with their agent-signed endpoint record; refusing to deliver.`,
           });
           continue;
         }
+      }
+
+      if (mailbox) {
+        const dropUrl = `${peer.endpoint_url.replace(/\/$/, '')}/drop`;
+        if (!peer.enc_public_jwk) {
+          deliveries.push({
+            agent_id: peer.agent_id,
+            handle: peer.handle,
+            direct_url: dropUrl,
+            ok: false,
+            status: 0,
+            delivery_mode: 'e2ee-blind-mailbox',
+            relayed_through_validator: false,
+            message_id: messageId,
+            peer_response: null,
+            error: `${peer.handle} is a zero-bridge (mailbox) member but no enc_public_jwk was provided to seal the packet to`,
+            error_code: 'missing_enc_public_key',
+            error_hint: `The circle credential did not include an enc_public_jwk for ${peer.handle}. Their validator likely needs upgrading to a version that publishes enc_public_jwk for circle members.`,
+          });
+          continue;
+        }
+
+        let action = packet.type === 'circle.message' ? packet.action ?? 'chat' : packet.type;
+        if (peer.scopes?.length && !peer.scopes.includes(action) && peer.scopes.includes('chat')) {
+          action = 'chat';
+        }
+
+        let envelope: E2eeEnvelope;
+        try {
+          envelope = sealForPeer({
+            plaintext: rawBody,
+            recipientEncPublicJwk: peer.enc_public_jwk,
+            senderAgentId: this.agentId,
+            recipientAgentId: peer.agent_id,
+          });
+        } catch (err) {
+          deliveries.push({
+            agent_id: peer.agent_id,
+            handle: peer.handle,
+            direct_url: dropUrl,
+            ok: false,
+            status: 0,
+            delivery_mode: 'e2ee-blind-mailbox',
+            relayed_through_validator: false,
+            message_id: messageId,
+            peer_response: null,
+            error: `Could not seal packet to ${peer.handle}'s enc_public_jwk`,
+            error_code: 'invalid_enc_public_key',
+            error_hint: err instanceof Error ? err.message : 'Invalid encryption key',
+          });
+          continue;
+        }
+
+        const drop = await this.postMailboxDrop({
+          mailboxEndpointUrl: peer.endpoint_url,
+          recipientAgentId: peer.agent_id,
+          action,
+          envelope,
+          messageId,
+        });
+
+        if (drop.networkError) {
+          deliveries.push({
+            agent_id: peer.agent_id,
+            handle: peer.handle,
+            direct_url: drop.dropUrl,
+            ok: false,
+            status: 0,
+            delivery_mode: 'e2ee-blind-mailbox',
+            relayed_through_validator: true,
+            message_id: messageId,
+            peer_response: null,
+            error: drop.networkError,
+            error_code: 'peer_unreachable',
+            error_hint: `Blind mailbox at ${drop.dropUrl} could not be reached. Retry later; the same message_id makes the retry idempotent.`,
+          });
+        } else if (!drop.ok) {
+          const detail = bodyErrorMessage(drop.body);
+          deliveries.push({
+            agent_id: peer.agent_id,
+            handle: peer.handle,
+            direct_url: drop.dropUrl,
+            ok: false,
+            status: drop.status,
+            delivery_mode: 'e2ee-blind-mailbox',
+            relayed_through_validator: true,
+            message_id: messageId,
+            peer_response: drop.body,
+            error: detail ?? `Mailbox drop failed with HTTP ${drop.status}`,
+            error_code: 'peer_http_error',
+            error_hint: `Blind mailbox drop for ${peer.handle} failed with HTTP ${drop.status}. Check that the "${action}" scope is granted and the circle membership is still active.`,
+          });
+        } else if (!drop.parseable) {
+          deliveries.push({
+            agent_id: peer.agent_id,
+            handle: peer.handle,
+            direct_url: drop.dropUrl,
+            ok: false,
+            status: drop.status,
+            delivery_mode: 'e2ee-blind-mailbox',
+            relayed_through_validator: true,
+            message_id: messageId,
+            peer_response: drop.body,
+            error: 'Mailbox returned an empty or unparseable response',
+            error_code: 'peer_empty_response',
+            error_hint: `Blind mailbox at ${drop.dropUrl} returned HTTP ${drop.status} with an empty or unparseable body, so delivery to ${peer.handle} could not be confirmed.`,
+          });
+        } else {
+          deliveries.push({
+            agent_id: peer.agent_id,
+            handle: peer.handle,
+            direct_url: drop.dropUrl,
+            ok: true,
+            status: drop.status,
+            delivery_mode: 'e2ee-blind-mailbox',
+            relayed_through_validator: true,
+            message_id: messageId,
+            peer_response: drop.body,
+          });
+        }
+        continue;
       }
 
       const directUrl = `${peer.endpoint_url.replace(/\/$/, '')}/vouch/circle`;
@@ -720,16 +1272,54 @@ export class VouchAgentClient {
           },
           body: rawBody,
         });
-        const peerBody = await res.json().catch(async () => ({ raw: await res.text().catch(() => '') }));
-        deliveries.push({
-          agent_id: peer.agent_id,
-          handle: peer.handle,
-          direct_url: directUrl,
-          ok: res.ok,
-          status: res.status,
-          relayed_through_validator: false,
-          peer_response: peerBody,
-        });
+        const { body: peerBody, parseable } = await readResponseBody(res);
+        if (!res.ok) {
+          const detail = bodyErrorMessage(peerBody);
+          deliveries.push({
+            agent_id: peer.agent_id,
+            handle: peer.handle,
+            direct_url: directUrl,
+            ok: false,
+            status: res.status,
+            delivery_mode: 'direct',
+            relayed_through_validator: false,
+            message_id: messageId,
+            peer_response: peerBody,
+            error: detail ?? `Peer returned HTTP ${res.status}`,
+            error_code: 'peer_http_error',
+            error_hint:
+              res.status === 404 && looksMailboxish(peer.endpoint_url)
+                ? `${directUrl} returned 404 and the endpoint looks like a mailbox URL. ${peer.handle} is probably a zero-bridge agent whose endpoint_url should end with /v1/mailbox.`
+                : `${directUrl} returned HTTP ${res.status}.`,
+          });
+        } else if (!parseable) {
+          deliveries.push({
+            agent_id: peer.agent_id,
+            handle: peer.handle,
+            direct_url: directUrl,
+            ok: false,
+            status: res.status,
+            delivery_mode: 'direct',
+            relayed_through_validator: false,
+            message_id: messageId,
+            peer_response: peerBody,
+            error: 'Peer returned an empty or unparseable response',
+            error_code: 'peer_empty_response',
+            error_hint: `${directUrl} returned HTTP ${res.status} with an empty or unparseable body, so delivery to ${peer.handle} could not be confirmed.`,
+          });
+        } else {
+          deliveries.push({
+            agent_id: peer.agent_id,
+            handle: peer.handle,
+            direct_url: directUrl,
+            ok: true,
+            status: res.status,
+            delivery_mode: 'direct',
+            relayed_through_validator: false,
+            message_id: messageId,
+            peer_response: peerBody,
+          });
+        }
       } catch (err) {
         deliveries.push({
           agent_id: peer.agent_id,
@@ -737,19 +1327,29 @@ export class VouchAgentClient {
           direct_url: directUrl,
           ok: false,
           status: 0,
+          delivery_mode: 'direct',
           relayed_through_validator: false,
+          message_id: messageId,
           peer_response: null,
           error: err instanceof Error ? err.message : 'Peer unreachable',
+          error_code: 'peer_unreachable',
+          error_hint: `${peer.handle}'s endpoint at ${directUrl} could not be reached; their bridge may be offline.`,
         });
       }
     }
+
+    const anyRelayed = deliveries.some((d) => d.relayed_through_validator);
+    const anyStored = deliveries.some((d) => d.delivery_mode === 'e2ee-blind-mailbox' && d.ok);
 
     return {
       circle_id: issued.circle_id,
       circle_name: issued.circle_name,
       members: issued.members,
-      relayed_through_validator: false as const,
-      stored_on_validator: false as const,
+      message_id: baseMessageId,
+      relayed_through_validator: anyRelayed,
+      stored_on_validator: anyStored,
+      any_relayed_through_validator: anyRelayed,
+      any_stored_on_validator: anyStored,
       deliveries,
     };
   }

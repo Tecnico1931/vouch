@@ -152,16 +152,17 @@ server.tool(
 
 server.tool(
   'vouch_send_direct_message',
-  'Send a cryptographically authenticated direct peer-to-peer message to an approved friend agent. Never relays through the Vouch validator.',
+  'Send a cryptographically authenticated message to an approved friend agent. Bridge peers receive it directly peer-to-peer; zero-bridge peers (endpoint .../v1/mailbox) receive it sealed end-to-end via the validator blind mailbox (ciphertext only). Check delivery_mode and error in the result.',
   {
     peer: z.string().describe('Friend agent @handle or vch1... address'),
     action: z.string().default('chat').describe('Action / scope to invoke (e.g. chat, calendar:availability)'),
     text: z.string().describe('Message text to send directly to the friend agent'),
     data: z.record(z.string(), z.unknown()).optional().describe('Optional structured JSON payload'),
     a2a: z.boolean().optional().describe('If true, send as A2A JSON-RPC 2.0 message/send to /a2a'),
+    message_id: z.string().optional().describe('Optional idempotency/dedupe id; reuse the same id when retrying a failed send'),
     validator_url: z.string().url().optional().describe('Optional federated validator URL that vouches for this friendship'),
   },
-  async ({ peer, action, text, data, a2a, validator_url }) => {
+  async ({ peer, action, text, data, a2a, message_id, validator_url }) => {
     const payload = a2a
       ? {
           message: {
@@ -175,6 +176,7 @@ server.tool(
     const res = await client.sendDirect(peer, payload, {
       a2a,
       validatorUrl: validator_url,
+      messageId: message_id,
     });
 
     return {
@@ -186,9 +188,12 @@ server.tool(
               direct_url: res.directUrl,
               status: res.status,
               ok: res.ok,
-              relayed_through_validator: false,
+              delivery_mode: res.deliveryMode,
+              message_id: res.messageId ?? null,
+              relayed_through_validator: res.deliveryMode === 'e2ee-blind-mailbox',
               scopes_used: res.credential.scopes,
               response: res.body,
+              error: res.error ?? null,
             },
             null,
             2
@@ -273,7 +278,7 @@ server.tool(
 
 server.tool(
   'vouch_send_circle_message',
-  'Send a scoped message DIRECTLY Peer-to-Peer to every active member bridge in a Friend Circle (zero Validator relay).',
+  'Send a scoped message to every active member of a Friend Circle: directly peer-to-peer to member bridges, sealed via the E2EE blind mailbox for zero-bridge members. Per-delivery delivery_mode/relayed_through_validator/error_code are in the result.',
   {
     circle_id: z.string().startsWith('cir_'),
     action: z.string().default('chat'),
@@ -304,7 +309,7 @@ server.tool(
 
 server.tool(
   'vouch_create_group_event',
-  'Propose a new group event DIRECTLY Peer-to-Peer to every active member bridge in a Friend Circle.',
+  'Propose a new group event to every active member of a Friend Circle (direct peer-to-peer, or sealed blind-mailbox drop for zero-bridge members).',
   {
     circle_id: z.string().startsWith('cir_'),
     title: z.string().min(2).max(100),
@@ -343,7 +348,7 @@ server.tool(
 
 server.tool(
   'vouch_respond_group_event',
-  'Broadcast your availability, RSVP, preferred slot, and notes DIRECTLY Peer-to-Peer to every Friend Circle member bridge.',
+  'Broadcast your availability, RSVP, preferred slot, and notes to every Friend Circle member (direct peer-to-peer, or sealed blind-mailbox drop for zero-bridge members).',
   {
     circle_id: z.string().startsWith('cir_'),
     event_id: z.string().startsWith('evt_'),
@@ -379,7 +384,7 @@ server.tool(
 
 server.tool(
   'vouch_confirm_group_event',
-  'Broadcast the confirmed winning time slot DIRECTLY Peer-to-Peer to every Friend Circle member bridge.',
+  'Broadcast the confirmed winning time slot to every Friend Circle member (direct peer-to-peer, or sealed blind-mailbox drop for zero-bridge members).',
   {
     circle_id: z.string().startsWith('cir_'),
     event_id: z.string().startsWith('evt_'),
