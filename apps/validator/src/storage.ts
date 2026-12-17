@@ -66,6 +66,10 @@ export interface ValidatorStore {
     params: { handle: string; display_name: string; updated_at: number }
   ): Promise<void>;
   deleteAgent(id: string): Promise<void>;
+  /** Presence (B4): record agent activity (epoch seconds). */
+  updateAgentLastSeen(agentId: string, ts: number): Promise<void>;
+  /** Push webhook (B3): url/secret already validated/encrypted by caller; null clears. */
+  setAgentPushWebhook(agentId: string, url: string | null, secret: string | null): Promise<void>;
 
   // Friend Codes
   getFriendCode(code: string): Promise<FriendCodeRow | undefined>;
@@ -106,8 +110,22 @@ export interface ValidatorStore {
   upsertHostedMcpAgent(row: HostedMcpAgentRow): Promise<void>;
   getHostedMcpAgentById(agentId: string): Promise<HostedMcpAgentRow | undefined>;
   getHostedMcpAgentByTokenHash(tokenHash: string): Promise<HostedMcpAgentRow | undefined>;
-  insertBlindMailbox(row: BlindMailboxRow): Promise<void>;
+  /**
+   * Insert a mailbox row. Idempotent on (sender_agent_id, client_message_id) when the
+   * client id is present (C1): a duplicate returns the existing row with duplicate=true
+   * and inserts nothing.
+   */
+  insertBlindMailbox(row: BlindMailboxRow): Promise<{ row: BlindMailboxRow; duplicate: boolean }>;
+  /**
+   * Return all un-read (read_at IS NULL) rows for the recipient and stamp delivered_at
+   * on first pull (B4). Rows are retained until ack or expiry, so a pull without a
+   * subsequent ack re-returns delivered-but-unacked rows (at-least-once).
+   */
   pullBlindMailbox(recipientAgentId: string, nowSeconds: number): Promise<BlindMailboxRow[]>;
+  /** Mark rows read (ack). Ids may be row ids or client_message_ids. Returns acked row ids. */
+  ackBlindMailbox(recipientAgentId: string, ids: string[], nowSeconds: number): Promise<string[]>;
+  /** Sender-only status lookup (B4). Ids may be row ids or client_message_ids. */
+  getBlindMailboxForSender(senderAgentId: string, ids: string[]): Promise<BlindMailboxRow[]>;
 
   // MCP OAuth 2.1 (Sign in with Vouch)
   insertOAuthClient(row: OAuthClientRow): Promise<void>;
@@ -127,6 +145,25 @@ export interface ValidatorStore {
 // ============================================================================
 // 1. Local SQLite Implementation (node:sqlite — zero-config dev & tests)
 // ============================================================================
+
+function normalizeSqliteAgent(row: AgentRow): AgentRow {
+  return {
+    ...row,
+    verified_domain: row.verified_domain ?? null,
+    last_seen_at: row.last_seen_at ?? null,
+    push_webhook_url: row.push_webhook_url ?? null,
+    push_webhook_secret: row.push_webhook_secret ?? null,
+  };
+}
+
+function normalizeSqliteMailbox(row: BlindMailboxRow): BlindMailboxRow {
+  return {
+    ...row,
+    client_message_id: row.client_message_id ?? null,
+    delivered_at: row.delivered_at ?? null,
+    read_at: row.read_at ?? null,
+  };
+}
 
 export class SqliteValidatorStore implements ValidatorStore {
   public readonly driver = 'sqlite' as const;
@@ -187,6 +224,9 @@ export class SqliteValidatorStore implements ValidatorStore {
         endpoint_seq INTEGER NOT NULL DEFAULT 1,
         transports_json TEXT NOT NULL,
         verified_domain TEXT,
+        last_seen_at INTEGER,
+        push_webhook_url TEXT,
+        push_webhook_secret TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -276,7 +316,10 @@ export class SqliteValidatorStore implements ValidatorStore {
         action TEXT NOT NULL,
         ciphertext_json TEXT NOT NULL,
         created_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL
+        expires_at INTEGER NOT NULL,
+        client_message_id TEXT,
+        delivered_at INTEGER,
+        read_at INTEGER
       );
 
       CREATE INDEX IF NOT EXISTS idx_mailbox_recipient ON blind_mailbox(recipient_agent_id, created_at);
@@ -323,11 +366,30 @@ export class SqliteValidatorStore implements ValidatorStore {
       DROP TABLE IF EXISTS circle_events;
       DROP TABLE IF EXISTS circle_messages;
     `);
-    try {
-      this.db.exec('ALTER TABLE agents ADD COLUMN verified_domain TEXT;');
-    } catch {
-      // Column already exists on upgraded databases
+    // Migration-safe column additions for pre-existing databases (batch1+2):
+    // each ALTER is a no-op error when the column already exists.
+    for (const ddl of [
+      'ALTER TABLE agents ADD COLUMN verified_domain TEXT;',
+      'ALTER TABLE agents ADD COLUMN last_seen_at INTEGER;',
+      'ALTER TABLE agents ADD COLUMN push_webhook_url TEXT;',
+      'ALTER TABLE agents ADD COLUMN push_webhook_secret TEXT;',
+      'ALTER TABLE blind_mailbox ADD COLUMN client_message_id TEXT;',
+      'ALTER TABLE blind_mailbox ADD COLUMN delivered_at INTEGER;',
+      'ALTER TABLE blind_mailbox ADD COLUMN read_at INTEGER;',
+    ]) {
+      try {
+        this.db.exec(ddl);
+      } catch {
+        // Column already exists on upgraded databases
+      }
     }
+    // C1 idempotency: one row per (sender, client_message_id); NULL client ids exempt.
+    this.db.exec(
+      'CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_sender_client_msg ON blind_mailbox(sender_agent_id, client_message_id) WHERE client_message_id IS NOT NULL;'
+    );
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_mailbox_sender ON blind_mailbox(sender_agent_id, created_at);'
+    );
   }
 
   close(): void {
@@ -455,19 +517,19 @@ export class SqliteValidatorStore implements ValidatorStore {
 
   async getAgentById(id: string) {
     const row = this.db.prepare('SELECT * FROM agents WHERE id = ?').get(id) as unknown as AgentRow | undefined;
-    return row ? { ...row, verified_domain: row.verified_domain ?? null } : undefined;
+    return row ? normalizeSqliteAgent(row) : undefined;
   }
 
   async getAgentByHandle(handle: string) {
     const row = this.db.prepare('SELECT * FROM agents WHERE handle = ?').get(handle) as unknown as AgentRow | undefined;
-    return row ? { ...row, verified_domain: row.verified_domain ?? null } : undefined;
+    return row ? normalizeSqliteAgent(row) : undefined;
   }
 
   async listAgentsByOwner(ownerId: string) {
     const rows = this.db
       .prepare('SELECT * FROM agents WHERE owner_id = ? ORDER BY created_at ASC')
       .all(ownerId) as unknown as AgentRow[];
-    return rows.map((row) => ({ ...row, verified_domain: row.verified_domain ?? null }));
+    return rows.map(normalizeSqliteAgent);
   }
 
   async insertAgent(row: AgentRow) {
@@ -476,8 +538,9 @@ export class SqliteValidatorStore implements ValidatorStore {
         `INSERT INTO agents (
           id, owner_id, is_external, home_validator, handle, display_name, public_jwk, jkt,
           endpoint_url, agent_card_url, endpoint_record_jwt, endpoint_seq,
-          transports_json, verified_domain, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          transports_json, verified_domain, last_seen_at, push_webhook_url, push_webhook_secret,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         row.id,
@@ -494,6 +557,9 @@ export class SqliteValidatorStore implements ValidatorStore {
         row.endpoint_seq,
         row.transports_json,
         row.verified_domain ?? null,
+        row.last_seen_at ?? null,
+        row.push_webhook_url ?? null,
+        row.push_webhook_secret ?? null,
         row.created_at,
         row.updated_at
       );
@@ -542,6 +608,16 @@ export class SqliteValidatorStore implements ValidatorStore {
 
   async deleteAgent(id: string) {
     this.db.prepare('DELETE FROM agents WHERE id = ?').run(id);
+  }
+
+  async updateAgentLastSeen(agentId: string, ts: number) {
+    this.db.prepare('UPDATE agents SET last_seen_at = ? WHERE id = ?').run(ts, agentId);
+  }
+
+  async setAgentPushWebhook(agentId: string, url: string | null, secret: string | null) {
+    this.db
+      .prepare('UPDATE agents SET push_webhook_url = ?, push_webhook_secret = ? WHERE id = ?')
+      .run(url, secret, agentId);
   }
 
   async getFriendCode(code: string) {
@@ -781,10 +857,12 @@ export class SqliteValidatorStore implements ValidatorStore {
   }
 
   async insertBlindMailbox(row: BlindMailboxRow) {
-    this.db
+    const res = this.db
       .prepare(
-        `INSERT INTO blind_mailbox (id, recipient_agent_id, sender_agent_id, sender_handle, friendship_id, action, ciphertext_json, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT OR IGNORE INTO blind_mailbox (
+           id, recipient_agent_id, sender_agent_id, sender_handle, friendship_id, action,
+           ciphertext_json, created_at, expires_at, client_message_id, delivered_at, read_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         row.id,
@@ -795,19 +873,74 @@ export class SqliteValidatorStore implements ValidatorStore {
         row.action,
         row.ciphertext_json,
         row.created_at,
-        row.expires_at
+        row.expires_at,
+        row.client_message_id ?? null,
+        row.delivered_at ?? null,
+        row.read_at ?? null
       );
+    if (Number(res.changes) > 0) {
+      return { row: normalizeSqliteMailbox(row), duplicate: false };
+    }
+    // Conflict on (sender, client_message_id): return the pre-existing row (C1).
+    const existing = this.db
+      .prepare('SELECT * FROM blind_mailbox WHERE sender_agent_id = ? AND client_message_id = ?')
+      .get(row.sender_agent_id, row.client_message_id ?? null) as unknown as BlindMailboxRow | undefined;
+    if (!existing) throw new Error('Mailbox insert ignored but no existing row found');
+    return { row: normalizeSqliteMailbox(existing), duplicate: true };
   }
 
   async pullBlindMailbox(recipientAgentId: string, nowSeconds: number) {
     this.db.prepare('DELETE FROM blind_mailbox WHERE expires_at <= ?').run(nowSeconds);
     const rows = this.db
-      .prepare('SELECT * FROM blind_mailbox WHERE recipient_agent_id = ? ORDER BY created_at ASC')
+      .prepare(
+        'SELECT * FROM blind_mailbox WHERE recipient_agent_id = ? AND read_at IS NULL ORDER BY created_at ASC'
+      )
       .all(recipientAgentId) as unknown as BlindMailboxRow[];
     if (rows.length > 0) {
-      this.db.prepare('DELETE FROM blind_mailbox WHERE recipient_agent_id = ?').run(recipientAgentId);
+      // Stamp first delivery; rows stay until ack/expiry (B4 at-least-once).
+      this.db
+        .prepare(
+          'UPDATE blind_mailbox SET delivered_at = COALESCE(delivered_at, ?) WHERE recipient_agent_id = ? AND read_at IS NULL'
+        )
+        .run(nowSeconds, recipientAgentId);
     }
-    return rows;
+    return rows.map((r) =>
+      normalizeSqliteMailbox({ ...r, delivered_at: r.delivered_at ?? nowSeconds })
+    );
+  }
+
+  async ackBlindMailbox(recipientAgentId: string, ids: string[], nowSeconds: number) {
+    if (ids.length === 0) return [];
+    const qs = ids.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM blind_mailbox
+         WHERE recipient_agent_id = ? AND (id IN (${qs}) OR client_message_id IN (${qs}))`
+      )
+      .all(recipientAgentId, ...ids, ...ids) as unknown as Array<{ id: string }>;
+    if (rows.length > 0) {
+      const rowQs = rows.map(() => '?').join(',');
+      this.db
+        .prepare(
+          `UPDATE blind_mailbox
+           SET read_at = COALESCE(read_at, ?), delivered_at = COALESCE(delivered_at, ?)
+           WHERE id IN (${rowQs})`
+        )
+        .run(nowSeconds, nowSeconds, ...rows.map((r) => r.id));
+    }
+    return rows.map((r) => r.id);
+  }
+
+  async getBlindMailboxForSender(senderAgentId: string, ids: string[]) {
+    if (ids.length === 0) return [];
+    const qs = ids.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM blind_mailbox
+         WHERE sender_agent_id = ? AND (id IN (${qs}) OR client_message_id IN (${qs}))`
+      )
+      .all(senderAgentId, ...ids, ...ids) as unknown as BlindMailboxRow[];
+    return rows.map(normalizeSqliteMailbox);
   }
 
   async insertOAuthClient(row: OAuthClientRow) {
@@ -940,6 +1073,10 @@ function normalizeAgent(r: Record<string, unknown>): AgentRow {
     endpoint_seq: toNum(r.endpoint_seq),
     transports_json: String(r.transports_json),
     verified_domain: r.verified_domain === null || r.verified_domain === undefined ? null : String(r.verified_domain),
+    last_seen_at: toOptNum(r.last_seen_at),
+    push_webhook_url: r.push_webhook_url === null || r.push_webhook_url === undefined ? null : String(r.push_webhook_url),
+    push_webhook_secret:
+      r.push_webhook_secret === null || r.push_webhook_secret === undefined ? null : String(r.push_webhook_secret),
     created_at: toNum(r.created_at),
     updated_at: toNum(r.updated_at),
   };
@@ -1004,6 +1141,24 @@ function normalizeFriendship(r: Record<string, unknown>): FriendshipRow {
   };
 }
 
+function normalizeMailbox(r: Record<string, unknown>): BlindMailboxRow {
+  return {
+    id: String(r.id),
+    recipient_agent_id: String(r.recipient_agent_id),
+    sender_agent_id: String(r.sender_agent_id),
+    sender_handle: String(r.sender_handle),
+    friendship_id: String(r.friendship_id),
+    action: String(r.action),
+    ciphertext_json: String(r.ciphertext_json),
+    created_at: toNum(r.created_at),
+    expires_at: toNum(r.expires_at),
+    client_message_id:
+      r.client_message_id === null || r.client_message_id === undefined ? null : String(r.client_message_id),
+    delivered_at: toOptNum(r.delivered_at),
+    read_at: toOptNum(r.read_at),
+  };
+}
+
 export class NeonValidatorStore implements ValidatorStore {
   public readonly driver = 'neon' as const;
   private sql: ReturnType<typeof neon> | null = null;
@@ -1060,11 +1215,17 @@ export class NeonValidatorStore implements ValidatorStore {
         endpoint_seq INTEGER NOT NULL DEFAULT 1,
         transports_json TEXT NOT NULL,
         verified_domain TEXT,
+        last_seen_at BIGINT,
+        push_webhook_url TEXT,
+        push_webhook_secret TEXT,
         created_at BIGINT NOT NULL,
         updated_at BIGINT NOT NULL
       )
     `;
     await sql`ALTER TABLE agents ADD COLUMN IF NOT EXISTS verified_domain TEXT`;
+    await sql`ALTER TABLE agents ADD COLUMN IF NOT EXISTS last_seen_at BIGINT`;
+    await sql`ALTER TABLE agents ADD COLUMN IF NOT EXISTS push_webhook_url TEXT`;
+    await sql`ALTER TABLE agents ADD COLUMN IF NOT EXISTS push_webhook_secret TEXT`;
     await sql`
       CREATE TABLE IF NOT EXISTS owner_passkeys (
         credential_id TEXT PRIMARY KEY,
@@ -1154,10 +1315,18 @@ export class NeonValidatorStore implements ValidatorStore {
         action TEXT NOT NULL,
         ciphertext_json TEXT NOT NULL,
         created_at BIGINT NOT NULL,
-        expires_at BIGINT NOT NULL
+        expires_at BIGINT NOT NULL,
+        client_message_id TEXT,
+        delivered_at BIGINT,
+        read_at BIGINT
       )
     `;
+    await sql`ALTER TABLE blind_mailbox ADD COLUMN IF NOT EXISTS client_message_id TEXT`;
+    await sql`ALTER TABLE blind_mailbox ADD COLUMN IF NOT EXISTS delivered_at BIGINT`;
+    await sql`ALTER TABLE blind_mailbox ADD COLUMN IF NOT EXISTS read_at BIGINT`;
     await sql`CREATE INDEX IF NOT EXISTS idx_mailbox_recipient ON blind_mailbox(recipient_agent_id, created_at)`;
+    await sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_sender_client_msg ON blind_mailbox(sender_agent_id, client_message_id) WHERE client_message_id IS NOT NULL`;
+    await sql`CREATE INDEX IF NOT EXISTS idx_mailbox_sender ON blind_mailbox(sender_agent_id, created_at)`;
     await sql`
       CREATE TABLE IF NOT EXISTS oauth_clients (
         client_id TEXT PRIMARY KEY,
@@ -1360,12 +1529,15 @@ export class NeonValidatorStore implements ValidatorStore {
       INSERT INTO agents (
         id, owner_id, is_external, home_validator, handle, display_name, public_jwk, jkt,
         endpoint_url, agent_card_url, endpoint_record_jwt, endpoint_seq,
-        transports_json, verified_domain, created_at, updated_at
+        transports_json, verified_domain, last_seen_at, push_webhook_url, push_webhook_secret,
+        created_at, updated_at
       ) VALUES (
         ${row.id}, ${row.owner_id}, ${row.is_external}, ${row.home_validator}, ${row.handle},
         ${row.display_name}, ${row.public_jwk}, ${row.jkt}, ${row.endpoint_url},
         ${row.agent_card_url}, ${row.endpoint_record_jwt}, ${row.endpoint_seq},
-        ${row.transports_json}, ${row.verified_domain ?? null}, ${row.created_at}, ${row.updated_at}
+        ${row.transports_json}, ${row.verified_domain ?? null}, ${row.last_seen_at ?? null},
+        ${row.push_webhook_url ?? null}, ${row.push_webhook_secret ?? null},
+        ${row.created_at}, ${row.updated_at}
       )
     `;
   }
@@ -1412,6 +1584,16 @@ export class NeonValidatorStore implements ValidatorStore {
 
   async deleteAgent(id: string) {
     await this.getSql()`DELETE FROM agents WHERE id = ${id}`;
+  }
+
+  async updateAgentLastSeen(agentId: string, ts: number) {
+    await this.getSql()`UPDATE agents SET last_seen_at = ${ts} WHERE id = ${agentId}`;
+  }
+
+  async setAgentPushWebhook(agentId: string, url: string | null, secret: string | null) {
+    await this.getSql()`
+      UPDATE agents SET push_webhook_url = ${url}, push_webhook_secret = ${secret} WHERE id = ${agentId}
+    `;
   }
 
   async getFriendCode(code: string) {
@@ -1658,33 +1840,63 @@ export class NeonValidatorStore implements ValidatorStore {
   }
 
   async insertBlindMailbox(row: BlindMailboxRow) {
-    await this.getSql()`
-      INSERT INTO blind_mailbox (id, recipient_agent_id, sender_agent_id, sender_handle, friendship_id, action, ciphertext_json, created_at, expires_at)
-      VALUES (${row.id}, ${row.recipient_agent_id}, ${row.sender_agent_id}, ${row.sender_handle}, ${row.friendship_id}, ${row.action}, ${row.ciphertext_json}, ${row.created_at}, ${row.expires_at})
-    `;
+    const sql = this.getSql();
+    const inserted = (await sql`
+      INSERT INTO blind_mailbox (
+        id, recipient_agent_id, sender_agent_id, sender_handle, friendship_id, action,
+        ciphertext_json, created_at, expires_at, client_message_id, delivered_at, read_at
+      )
+      VALUES (
+        ${row.id}, ${row.recipient_agent_id}, ${row.sender_agent_id}, ${row.sender_handle},
+        ${row.friendship_id}, ${row.action}, ${row.ciphertext_json}, ${row.created_at},
+        ${row.expires_at}, ${row.client_message_id ?? null}, ${row.delivered_at ?? null},
+        ${row.read_at ?? null}
+      )
+      ON CONFLICT (sender_agent_id, client_message_id) WHERE client_message_id IS NOT NULL DO NOTHING
+      RETURNING *
+    `) as Array<Record<string, unknown>>;
+    if (inserted[0]) return { row: normalizeMailbox(inserted[0]), duplicate: false };
+    const existing = (await sql`
+      SELECT * FROM blind_mailbox
+      WHERE sender_agent_id = ${row.sender_agent_id} AND client_message_id = ${row.client_message_id ?? null}
+    `) as Array<Record<string, unknown>>;
+    if (!existing[0]) throw new Error('Mailbox insert conflicted but no existing row found');
+    return { row: normalizeMailbox(existing[0]), duplicate: true };
   }
 
   async pullBlindMailbox(recipientAgentId: string, nowSeconds: number) {
     const sql = this.getSql();
     await sql`DELETE FROM blind_mailbox WHERE expires_at <= ${nowSeconds}`;
     const rows = (await sql`
-      DELETE FROM blind_mailbox
-      WHERE recipient_agent_id = ${recipientAgentId}
+      UPDATE blind_mailbox
+      SET delivered_at = COALESCE(delivered_at, ${nowSeconds})
+      WHERE recipient_agent_id = ${recipientAgentId} AND read_at IS NULL
       RETURNING *
     `) as Array<Record<string, unknown>>;
-    return rows
-      .map((r) => ({
-        id: String(r.id),
-        recipient_agent_id: String(r.recipient_agent_id),
-        sender_agent_id: String(r.sender_agent_id),
-        sender_handle: String(r.sender_handle),
-        friendship_id: String(r.friendship_id),
-        action: String(r.action),
-        ciphertext_json: String(r.ciphertext_json),
-        created_at: toNum(r.created_at),
-        expires_at: toNum(r.expires_at),
-      }))
-      .sort((a, b) => a.created_at - b.created_at);
+    return rows.map(normalizeMailbox).sort((a, b) => a.created_at - b.created_at);
+  }
+
+  async ackBlindMailbox(recipientAgentId: string, ids: string[], nowSeconds: number) {
+    if (ids.length === 0) return [];
+    const rows = (await this.getSql()`
+      UPDATE blind_mailbox
+      SET read_at = COALESCE(read_at, ${nowSeconds}),
+          delivered_at = COALESCE(delivered_at, ${nowSeconds})
+      WHERE recipient_agent_id = ${recipientAgentId}
+        AND (id = ANY(${ids}) OR client_message_id = ANY(${ids}))
+      RETURNING id
+    `) as Array<Record<string, unknown>>;
+    return rows.map((r) => String(r.id));
+  }
+
+  async getBlindMailboxForSender(senderAgentId: string, ids: string[]) {
+    if (ids.length === 0) return [];
+    const rows = (await this.getSql()`
+      SELECT * FROM blind_mailbox
+      WHERE sender_agent_id = ${senderAgentId}
+        AND (id = ANY(${ids}) OR client_message_id = ANY(${ids}))
+    `) as Array<Record<string, unknown>>;
+    return rows.map(normalizeMailbox);
   }
 
   async insertOAuthClient(row: OAuthClientRow) {

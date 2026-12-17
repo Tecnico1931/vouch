@@ -30,6 +30,15 @@ export interface AgentRow {
   endpoint_seq: number;
   transports_json: string;
   verified_domain?: string | null;
+  /** Presence (batch1+2 B4): last credential-issue / mailbox-pull / hosted-MCP activity, epoch seconds. */
+  last_seen_at?: number | null;
+  /**
+   * Push webhook (batch1+2 B3). Stored on `agents` (not hosted_mcp_agents) so both
+   * bridged agents (REST, keypair-signed) and zero-bridge hosted agents (MCP tool)
+   * can register one. Secret is encrypted at rest when a master key is configured.
+   */
+  push_webhook_url?: string | null;
+  push_webhook_secret?: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -113,6 +122,12 @@ export interface BlindMailboxRow {
   ciphertext_json: string;
   created_at: number;
   expires_at: number;
+  /** Client-supplied idempotency key (batch1+2 C1); unique per sender when present. */
+  client_message_id?: string | null;
+  /** Set on first pull (batch1+2 B4); row is retained until ack (read) or expiry. */
+  delivered_at?: number | null;
+  /** Set on ack; read rows are excluded from pull but retained for sender status until expiry. */
+  read_at?: number | null;
 }
 
 export interface OAuthClientRow {

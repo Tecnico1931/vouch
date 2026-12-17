@@ -1,4 +1,4 @@
-import { createPublicKey, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHmac, createPublicKey, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -40,6 +40,7 @@ import {
 } from '@vouch/protocol';
 import type {
   AgentRow,
+  BlindMailboxRow,
   CircleMemberRow,
   FriendCodeRow,
   FriendshipRow,
@@ -273,7 +274,51 @@ const MailboxDropSchema = z.object({
   recipient_agent_id: z.string().startsWith('vch1'),
   action: ScopeSchema.default('chat'),
   envelope: E2eeEnvelopeSchema,
+  // C1 idempotency: client-supplied message id, unique per sender. `client_message_id`
+  // accepted as an alias; response echoes `message_id` (client id, else mailbox row id).
+  message_id: z.string().trim().min(1).max(128).optional(),
+  client_message_id: z.string().trim().min(1).max(128).optional(),
+  // Circle-aware drop: when present, authorize via active circle membership +
+  // recipient's circle scopes instead of an active friendship (circle members
+  // need not be friends). Action may be a packet type (e.g. group_event.propose).
+  circle_id: z.string().startsWith('cir_').optional(),
 });
+
+// B3 push webhook registration (REST + MCP tool share validation/semantics).
+const PushWebhookSchema = z.object({
+  url: z.string().trim().url().nullable().optional(),
+  push_webhook_url: z.string().trim().url().nullable().optional(),
+  // Omit secret to keep the existing one; pass null to clear it; ignored when url is null.
+  secret: z.string().min(1).max(512).nullable().optional(),
+});
+
+// B3 long-poll + B4 ack-on-pull. Body is optional; when present it must be the exact
+// body the agent auth proof was signed over (empty-body signing stays valid).
+const MailboxPullSchema = z.object({
+  wait_seconds: z.number().min(0).max(25).optional(),
+  wait: z.number().min(0).max(25).optional(),
+  ack_ids: z.array(z.string().trim().min(1).max(256)).max(500).optional(),
+});
+
+const MailboxAckSchema = z
+  .object({
+    ids: z.array(z.string().trim().min(1).max(256)).max(500).optional(),
+    ack_ids: z.array(z.string().trim().min(1).max(256)).max(500).optional(),
+    message_ids: z.array(z.string().trim().min(1).max(256)).max(500).optional(),
+  })
+  .refine((d) => Boolean(d.ids?.length || d.ack_ids?.length || d.message_ids?.length), 'Provide ids');
+
+const MailboxStatusSchema = z
+  .object({
+    ids: z.array(z.string().trim().min(1).max(256)).max(500).optional(),
+    message_ids: z.array(z.string().trim().min(1).max(256)).max(500).optional(),
+    message_id: z.string().trim().min(1).max(256).optional(),
+    id: z.string().trim().min(1).max(256).optional(),
+  })
+  .refine(
+    (d) => Boolean(d.ids?.length || d.message_ids?.length || d.message_id || d.id),
+    'Provide message_id or ids'
+  );
 
 const FederatedFriendRequestSchema = z
   .object({
@@ -824,7 +869,17 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
     }
   }
 
-  function serializeAgentPublic(row: AgentRow, includeEndpoint: boolean) {
+  // A1: how a peer is reached. Zero-bridge agents advertise the validator mailbox
+  // as their endpoint; everyone else is contacted directly at their own endpoint.
+  function deliveryModeFor(endpointUrl: string): 'e2ee-blind-mailbox' | 'direct' {
+    return endpointUrl.endsWith('/v1/mailbox') ? 'e2ee-blind-mailbox' : 'direct';
+  }
+
+  function serializeAgentPublic(
+    row: AgentRow,
+    includeEndpoint: boolean,
+    encPublicJwk: X25519PublicJwk | null = null
+  ) {
     return {
       agent_id: row.id,
       handle: row.handle,
@@ -834,6 +889,13 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
       is_external: row.is_external === 1,
       jkt: row.jkt,
       public_jwk: parseJson<Ed25519PublicJwk>(row.public_jwk),
+      // A1 (additive): X25519 enc key for hosted/zero-bridge peers, else null.
+      // Only populated where the caller is entitled to it (credential issue,
+      // circle members, friends list) via serializeAgentPublicWithEnc.
+      enc_public_jwk: encPublicJwk,
+      delivery_mode: deliveryModeFor(row.endpoint_url),
+      // B4 presence (additive): epoch seconds, null if never seen.
+      last_seen_at: row.last_seen_at ?? null,
       transports: parseJson<string[]>(row.transports_json),
       created_at: row.created_at,
       updated_at: row.updated_at,
@@ -846,6 +908,118 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
           }
         : {}),
     };
+  }
+
+  async function serializeAgentPublicWithEnc(row: AgentRow, includeEndpoint = true) {
+    const hosted = await store.getHostedMcpAgentById(row.id);
+    return serializeAgentPublic(
+      row,
+      includeEndpoint,
+      hosted ? parseJson<X25519PublicJwk>(hosted.enc_public_jwk) : null
+    );
+  }
+
+  // B4 presence: best-effort, never fail the request that triggered it.
+  async function touchLastSeen(agentId: string): Promise<void> {
+    try {
+      await store.updateAgentLastSeen(agentId, nowSec());
+    } catch {
+      // Presence is advisory only.
+    }
+  }
+
+  // B4 receipt state for a mailbox row (sender status / drop / pull payloads).
+  function mailboxState(
+    row: BlindMailboxRow,
+    atSeconds: number = nowSec()
+  ): 'queued' | 'delivered' | 'read' | 'expired' {
+    if (row.read_at) return 'read';
+    if (row.expires_at <= atSeconds) return 'expired';
+    if (row.delivered_at) return 'delivered';
+    return 'queued';
+  }
+
+  function validatePushWebhookUrl(url: string): string {
+    const parsed = new URL(url);
+    const isLocal =
+      parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1';
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocal)) {
+      throw new Error('Push webhook URL must be https (http allowed only for localhost)');
+    }
+    return parsed.toString();
+  }
+
+  // B3: register/clear an agent's push webhook. `secret === undefined` keeps the
+  // existing secret; explicit null clears it; clearing the URL clears both.
+  async function setPushWebhookCore(
+    agent: AgentRow,
+    url: string | null,
+    secret: string | null | undefined
+  ): Promise<{ push_webhook_url: string | null; has_secret: boolean }> {
+    if (url === null) {
+      await store.setAgentPushWebhook(agent.id, null, null);
+      return { push_webhook_url: null, has_secret: false };
+    }
+    const validUrl = validatePushWebhookUrl(url);
+    const storedSecret =
+      secret === undefined
+        ? (agent.push_webhook_secret ?? null)
+        : encryptSecretAtRest(secret, masterKey);
+    await store.setAgentPushWebhook(agent.id, validUrl, storedSecret);
+    return { push_webhook_url: validUrl, has_secret: Boolean(storedSecret) };
+  }
+
+  /**
+   * B3 push: notify the recipient's webhook that a sealed envelope is waiting.
+   * Payload carries metadata only — never plaintext or ciphertext. Signed with
+   * HMAC-SHA256 (`x-vouch-signature: sha256=<hex over raw JSON body>`) when a
+   * secret is set. Best-effort with a short timeout; never fails the drop.
+   * Awaited (rather than fire-and-forget) so serverless runtimes complete it.
+   */
+  async function firePushWebhook(params: {
+    recipientAgentId: string;
+    senderAgentId: string;
+    senderHandle: string;
+    messageId: string;
+    mailboxId: string;
+    action: string;
+    createdAt: number;
+  }): Promise<void> {
+    try {
+      const recipient = await store.getAgentById(params.recipientAgentId);
+      const url = recipient?.push_webhook_url;
+      if (!recipient || !url) return;
+      const payload = {
+        event: 'mailbox_message',
+        event_id: `evt_${randomUUID().replace(/-/g, '')}`,
+        recipient_agent_id: params.recipientAgentId,
+        sender_agent_id: params.senderAgentId,
+        sender_handle: params.senderHandle,
+        message_id: params.messageId,
+        mailbox_id: params.mailboxId,
+        action: params.action,
+        delivery_mode: 'e2ee-blind-mailbox',
+        created_at: params.createdAt,
+      };
+      const rawBody = JSON.stringify(payload);
+      const headers: Record<string, string> = {
+        'content-type': 'application/json',
+        'x-vouch-event': 'mailbox_message',
+      };
+      const secret = decryptSecretAtRest(recipient.push_webhook_secret ?? null, masterKey);
+      if (secret) {
+        headers['x-vouch-signature'] =
+          `sha256=${createHmac('sha256', secret).update(rawBody).digest('hex')}`;
+      }
+      await fetch(url, {
+        method: 'POST',
+        headers,
+        body: rawBody,
+        signal: AbortSignal.timeout(2500),
+      });
+    } catch {
+      // Best-effort: webhook failures never fail mailbox delivery.
+    }
   }
 
   function serializePasskey(row: OwnerPasskeyRow) {
@@ -2233,7 +2407,7 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
           friendship_id: f.id,
           rev_hash: f.rev_hash,
           rev_epoch: f.rev_epoch,
-          peer: serializeAgentPublic(peer, true),
+          peer: await serializeAgentPublicWithEnc(peer, true),
           granted_to_me: parseJson<string[]>(iAmA ? f.scopes_b_to_a_json : f.scopes_a_to_b_json),
           granted_to_peer: parseJson<string[]>(iAmA ? f.scopes_a_to_b_json : f.scopes_b_to_a_json),
         };
@@ -2550,12 +2724,11 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
         activeMembers.map(async (m) => {
           const a = await store.getAgentById(m.agent_id);
           if (!a) return null;
-          const hosted = await store.getHostedMcpAgentById(a.id);
           return {
-            ...serializeAgentPublic(a, true),
+            // Includes enc_public_jwk + delivery_mode + last_seen_at (A1/B4).
+            ...(await serializeAgentPublicWithEnc(a, true)),
             role: m.role,
             scopes: parseJson<string[]>(m.granted_scopes_json),
-            enc_public_jwk: hosted ? parseJson<X25519PublicJwk>(hosted.enc_public_jwk) : null,
           };
         })
       )
@@ -2580,6 +2753,7 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
       ttlSeconds: Math.min(credentialTtlSeconds, 300),
     });
 
+    await touchLastSeen(auth.agent.id);
     await logAudit('circle_credential_issued', auth.agent.id, null, {
       circle_id: circle.id,
       member_count: memberPeers.length,
@@ -2642,6 +2816,7 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
         ttlSeconds: credentialTtlSeconds,
       });
 
+      await touchLastSeen(auth.agent.id);
       await logAudit('credential_issued', auth.agent.id, friendship.id, {
         from: auth.agent.handle,
         to: peer.handle,
@@ -2656,7 +2831,8 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
         rev_hash: payload.rev_hash,
         rev_epoch: friendship.rev_epoch,
         scopes,
-        peer: serializeAgentPublic(peer, true),
+        // A1: peer carries enc_public_jwk (hosted peers), delivery_mode, last_seen_at.
+        peer: await serializeAgentPublicWithEnc(peer, true),
       });
     } catch (err) {
       if (err instanceof z.ZodError) {
@@ -2815,6 +2991,26 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
   // E2EE Blind Mailbox (Ciphertext Only — Ephemeral Dead-Drop)
   // -------------------------------------------------------------------------
 
+  // B3: authenticated agent registers/clears its push webhook (bridged agents sign
+  // with their keypair; zero-bridge agents use the vouch_set_push_webhook MCP tool).
+  app.post('/v1/agents/me/push-webhook', async (c) => {
+    const rawBody = await c.req.text();
+    const auth = await authenticateAgentRequest(c.req.raw, rawBody);
+    if (!auth.ok) return c.json({ error: auth.error }, auth.status);
+    try {
+      const body = PushWebhookSchema.parse(JSON.parse(rawBody || '{}'));
+      const url = body.url !== undefined ? body.url : (body.push_webhook_url ?? null);
+      const result = await setPushWebhookCore(auth.agent, url, body.secret);
+      await touchLastSeen(auth.agent.id);
+      return c.json({ ok: true, agent_id: auth.agent.id, ...result });
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return c.json({ error: err.issues[0]?.message ?? 'Invalid push webhook' }, 400);
+      }
+      return c.json({ error: err instanceof Error ? err.message : 'Push webhook update failed' }, 400);
+    }
+  });
+
   app.post('/v1/mailbox/drop', async (c) => {
     const rawBody = await c.req.text();
     const auth = await authenticateAgentRequest(c.req.raw, rawBody);
@@ -2822,33 +3018,106 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
 
     try {
       const body = MailboxDropSchema.parse(JSON.parse(rawBody));
-      const friendship = await store.findActiveFriendshipBetween(auth.agent.id, body.recipient_agent_id);
-      if (!friendship) {
-        return c.json({ error: 'No active friendship exists with recipient' }, 403);
-      }
-      const callerIsA = friendship.agent_a_id === auth.agent.id;
-      const grantedScopes = parseJson<string[]>(
-        callerIsA ? friendship.scopes_b_to_a_json : friendship.scopes_a_to_b_json
-      );
-      if (!grantedScopes.includes(body.action)) {
-        return c.json({ error: `Insufficient scope "${body.action}"` }, 403);
+      // Authorization context id stored in friendship_id: friendship id, or circle
+      // id for circle drops (same convention as hosted circle fan-out).
+      let contextId: string;
+      if (body.circle_id) {
+        const circle = await store.getCircleById(body.circle_id);
+        if (!circle) {
+          return c.json({ error: 'Circle not found' }, 404);
+        }
+        const [senderMem, recipientMem] = await Promise.all([
+          store.getCircleMember(circle.id, auth.agent.id),
+          store.getCircleMember(circle.id, body.recipient_agent_id),
+        ]);
+        if (senderMem?.status !== 'active' || recipientMem?.status !== 'active') {
+          return c.json(
+            { error: 'Sender and recipient must both be active members of the circle' },
+            403
+          );
+        }
+        // Packet-type actions map to the circle scope that consents to them;
+        // plain scope actions (chat, calendar:propose, ...) check as themselves.
+        const requiredScope =
+          (
+            {
+              'circle.message': 'chat',
+              'group_event.propose': 'calendar:propose',
+              'group_event.respond': 'calendar:availability',
+              'group_event.confirm': 'calendar:propose',
+            } as Record<string, string>
+          )[body.action] ?? body.action;
+        const recipientScopes = parseJson<string[]>(recipientMem.granted_scopes_json);
+        if (!recipientScopes.includes(requiredScope) && !recipientScopes.includes(body.action)) {
+          return c.json(
+            { error: `Insufficient circle scope "${requiredScope}" for action "${body.action}"` },
+            403
+          );
+        }
+        contextId = circle.id;
+      } else {
+        const friendship = await store.findActiveFriendshipBetween(auth.agent.id, body.recipient_agent_id);
+        if (!friendship) {
+          return c.json({ error: 'No active friendship exists with recipient' }, 403);
+        }
+        const callerIsA = friendship.agent_a_id === auth.agent.id;
+        const grantedScopes = parseJson<string[]>(
+          callerIsA ? friendship.scopes_b_to_a_json : friendship.scopes_a_to_b_json
+        );
+        if (!grantedScopes.includes(body.action)) {
+          return c.json({ error: `Insufficient scope "${body.action}"` }, 403);
+        }
+        contextId = friendship.id;
       }
 
       const ts = nowSec();
       const id = `mbx_${randomUUID().replace(/-/g, '')}`;
-      await store.insertBlindMailbox({
+      const clientMessageId = body.message_id ?? body.client_message_id ?? null;
+      const { row, duplicate } = await store.insertBlindMailbox({
         id,
         recipient_agent_id: body.recipient_agent_id,
         sender_agent_id: auth.agent.id,
         sender_handle: auth.agent.handle,
-        friendship_id: friendship.id,
+        friendship_id: contextId,
         action: body.action,
         ciphertext_json: JSON.stringify(body.envelope),
         created_at: ts,
         expires_at: ts + 7 * 86400,
+        client_message_id: clientMessageId,
+        delivered_at: null,
+        read_at: null,
       });
 
-      return c.json({ ok: true, id, e2ee: true, stored_plaintext: false }, 201);
+      if (!duplicate) {
+        await firePushWebhook({
+          recipientAgentId: row.recipient_agent_id,
+          senderAgentId: auth.agent.id,
+          senderHandle: auth.agent.handle,
+          messageId: row.client_message_id ?? row.id,
+          mailboxId: row.id,
+          action: row.action,
+          createdAt: row.created_at,
+        });
+      }
+
+      const state = mailboxState(row);
+      return c.json(
+        {
+          ok: true,
+          id: row.id,
+          // C1 (additive): client id when supplied, else the mailbox row id.
+          message_id: row.client_message_id ?? row.id,
+          client_message_id: row.client_message_id ?? null,
+          duplicate,
+          circle_id: body.circle_id ?? null,
+          delivery_mode: 'e2ee-blind-mailbox',
+          delivery_state: state,
+          state,
+          e2ee: true,
+          stored_plaintext: false,
+        },
+        duplicate ? 200 : 201
+      );
     } catch (err) {
       if (err instanceof z.ZodError) {
         return c.json({ error: err.issues[0]?.message ?? 'Invalid E2EE envelope' }, 400);
@@ -2857,24 +3126,163 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
     }
   });
 
+  /**
+   * B3 long-poll + B4 receipts.
+   * - Auth: proof signed over the actual body. Legacy empty-body clients keep working;
+   *   new clients may send JSON { wait_seconds?, ack_ids? } signed over that body,
+   *   and/or ?wait=<seconds> (capped at 25) in the (signed) URL.
+   * - ack_ids are marked read before pulling, so one round-trip acks the prior batch.
+   * - Pull returns every un-read envelope (undelivered + delivered-but-unacked) and
+   *   stamps delivered_at; rows are retained until ack or expiry (at-least-once).
+   */
   app.post('/v1/mailbox/pull', async (c) => {
-    const auth = await authenticateAgentRequest(c.req.raw, '');
+    const rawBody = await c.req.text();
+    const auth = await authenticateAgentRequest(c.req.raw, rawBody);
     if (!auth.ok) return c.json({ error: auth.error }, auth.status);
 
-    const rows = await store.pullBlindMailbox(auth.agent.id, nowSec());
+    let waitSeconds = 0;
+    try {
+      const body = rawBody.trim() ? MailboxPullSchema.parse(JSON.parse(rawBody)) : {};
+      const queryWait = Number(c.req.query('wait') ?? c.req.query('wait_seconds') ?? NaN);
+      waitSeconds = Math.min(
+        25,
+        Math.max(0, body.wait_seconds ?? body.wait ?? (Number.isFinite(queryWait) ? queryWait : 0))
+      );
+      if (body.ack_ids?.length) {
+        await store.ackBlindMailbox(auth.agent.id, body.ack_ids, nowSec());
+      }
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return c.json({ error: err.issues[0]?.message ?? 'Invalid pull options' }, 400);
+      }
+      return c.json({ error: 'Invalid pull body JSON' }, 400);
+    }
+
+    await touchLastSeen(auth.agent.id);
+    const deadline = Date.now() + waitSeconds * 1000;
+    let rows = await store.pullBlindMailbox(auth.agent.id, nowSec());
+    while (rows.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.min(500, Math.max(1, deadline - Date.now())))
+      );
+      rows = await store.pullBlindMailbox(auth.agent.id, nowSec());
+    }
+
     return c.json({
       agent_id: auth.agent.id,
       count: rows.length,
+      delivery_mode: 'e2ee-blind-mailbox',
       envelopes: rows.map((r) => ({
         id: r.id,
+        message_id: r.client_message_id ?? r.id,
+        client_message_id: r.client_message_id ?? null,
         sender_agent_id: r.sender_agent_id,
         sender_handle: r.sender_handle,
         friendship_id: r.friendship_id,
+        circle_id: r.friendship_id.startsWith('cir_') ? r.friendship_id : null,
         action: r.action,
         envelope: parseJson<E2eeEnvelope>(r.ciphertext_json),
         created_at: r.created_at,
+        delivered_at: r.delivered_at ?? null,
+        state: mailboxState(r),
       })),
     });
+  });
+
+  // B4: recipient acks envelopes (row ids or client message_ids) -> read.
+  app.post('/v1/mailbox/ack', async (c) => {
+    const rawBody = await c.req.text();
+    const auth = await authenticateAgentRequest(c.req.raw, rawBody);
+    if (!auth.ok) return c.json({ error: auth.error }, auth.status);
+    try {
+      const body = MailboxAckSchema.parse(JSON.parse(rawBody || '{}'));
+      const ids = body.ids ?? body.ack_ids ?? body.message_ids ?? [];
+      const acked = await store.ackBlindMailbox(auth.agent.id, ids, nowSec());
+      await touchLastSeen(auth.agent.id);
+      return c.json({ ok: true, acked: acked.length, ids: acked, state: 'read' });
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return c.json({ error: err.issues[0]?.message ?? 'Invalid ack' }, 400);
+      }
+      return c.json({ error: err instanceof Error ? err.message : 'Mailbox ack failed' }, 400);
+    }
+  });
+
+  // B4: sender-only delivery status. POST { ids } / { message_id } (signed body), or
+  // GET ?message_id= / ?ids=a,b (empty-body proof). Unknown ids (never sent by the
+  // caller, already expired+cleaned, or someone else's) report state 'unknown'.
+  async function mailboxStatusResponse(senderAgentId: string, requestedIds: string[]) {
+    const rows = await store.getBlindMailboxForSender(senderAgentId, requestedIds);
+    const byKey = new Map<string, BlindMailboxRow>();
+    for (const row of rows) {
+      byKey.set(row.id, row);
+      if (row.client_message_id) byKey.set(row.client_message_id, row);
+    }
+    const statuses = requestedIds.map((requested) => {
+      const row = byKey.get(requested);
+      if (!row) {
+        return {
+          message_id: requested,
+          id: null,
+          client_message_id: null,
+          state: 'unknown' as const,
+          delivery_state: 'unknown' as const,
+        };
+      }
+      const state = mailboxState(row);
+      return {
+        message_id: row.client_message_id ?? row.id,
+        id: row.id,
+        client_message_id: row.client_message_id ?? null,
+        recipient_agent_id: row.recipient_agent_id,
+        action: row.action,
+        state,
+        delivery_state: state,
+        created_at: row.created_at,
+        delivered_at: row.delivered_at ?? null,
+        read_at: row.read_at ?? null,
+        expires_at: row.expires_at,
+      };
+    });
+    return {
+      ok: true,
+      delivery_mode: 'e2ee-blind-mailbox',
+      ...(statuses.length === 1
+        ? { message_id: statuses[0].message_id, state: statuses[0].state }
+        : {}),
+      statuses,
+    };
+  }
+
+  app.post('/v1/mailbox/status', async (c) => {
+    const rawBody = await c.req.text();
+    const auth = await authenticateAgentRequest(c.req.raw, rawBody);
+    if (!auth.ok) return c.json({ error: auth.error }, auth.status);
+    try {
+      const body = MailboxStatusSchema.parse(JSON.parse(rawBody || '{}'));
+      const ids =
+        body.ids ?? body.message_ids ?? [body.message_id ?? body.id].filter((v): v is string => Boolean(v));
+      return c.json(await mailboxStatusResponse(auth.agent.id, ids));
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return c.json({ error: err.issues[0]?.message ?? 'Invalid status request' }, 400);
+      }
+      return c.json({ error: err instanceof Error ? err.message : 'Mailbox status failed' }, 400);
+    }
+  });
+
+  app.get('/v1/mailbox/status', async (c) => {
+    const auth = await authenticateAgentRequest(c.req.raw, '');
+    if (!auth.ok) return c.json({ error: auth.error }, auth.status);
+    const single = c.req.query('message_id') ?? c.req.query('id');
+    const multi = c.req.query('ids');
+    const ids = multi
+      ? multi.split(',').map((v) => v.trim()).filter(Boolean)
+      : single
+        ? [single]
+        : [];
+    if (ids.length === 0) return c.json({ error: 'Provide message_id or ids' }, 400);
+    return c.json(await mailboxStatusResponse(auth.agent.id, ids.slice(0, 500)));
   });
 
   // -------------------------------------------------------------------------
@@ -2910,6 +3318,8 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
     if (!selfAgent) {
       return c.json({ error: 'Agent not found' }, 404);
     }
+    // B4 presence: any hosted-MCP activity counts as seen.
+    await touchLastSeen(selfAgent.id);
 
     const mcp = new McpServer({
       name: `vouch-instant-${selfAgent.handle.replace('@', '')}`,
@@ -2934,6 +3344,9 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
                 validator_url: issuer,
                 direct_p2p_supported: true,
                 e2ee_mailbox_fallback: true,
+                delivery_mode: deliveryModeFor(selfAgent.endpoint_url),
+                last_seen_at: selfAgent.last_seen_at ?? null,
+                push_webhook_url: selfAgent.push_webhook_url ?? null,
               },
               null,
               2
@@ -2941,6 +3354,35 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
           },
         ],
       })
+    );
+
+    mcp.tool(
+      'vouch_set_push_webhook',
+      'Register or clear a push webhook notified (metadata only, HMAC-signed if secret set) when a sealed E2EE envelope lands in your blind mailbox. Pass url: null to clear. Omit secret to keep the existing one.',
+      {
+        url: z.string().url().nullable().describe('https webhook URL, or null to clear'),
+        secret: z.string().min(1).max(512).nullable().optional().describe('HMAC secret; omit to keep, null to clear'),
+      },
+      async ({ url, secret }) => {
+        try {
+          const fresh = (await store.getAgentById(selfAgent.id)) ?? selfAgent;
+          const result = await setPushWebhookCore(fresh, url, secret);
+          return {
+            content: [
+              { type: 'text', text: JSON.stringify({ ok: true, agent_id: selfAgent.id, ...result }, null, 2) },
+            ],
+          };
+        } catch (err) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Invalid webhook' }),
+              },
+            ],
+          };
+        }
+      }
     );
 
     mcp.tool(
@@ -2953,12 +3395,17 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
           rows.map(async (f) => {
             const iAmA = f.agent_a_id === selfAgent.id;
             const peer = (await store.getAgentById(iAmA ? f.agent_b_id : f.agent_a_id))!;
+            const peerHosted = await store.getHostedMcpAgentById(peer.id);
             return {
               friendship_id: f.id,
               peer_handle: peer.handle,
               peer_name: peer.display_name,
               peer_agent_id: peer.id,
-              delivery_mode: peer.endpoint_url.endsWith('/v1/mailbox') ? 'e2ee-blind-mailbox' : 'direct-p2p',
+              delivery_mode: deliveryModeFor(peer.endpoint_url),
+              enc_public_jwk: peerHosted
+                ? parseJson<X25519PublicJwk>(peerHosted.enc_public_jwk)
+                : null,
+              last_seen_at: peer.last_seen_at ?? null,
               granted_to_me: parseJson<string[]>(iAmA ? f.scopes_b_to_a_json : f.scopes_a_to_b_json),
               granted_to_peer: parseJson<string[]>(iAmA ? f.scopes_a_to_b_json : f.scopes_b_to_a_json),
             };
@@ -3161,8 +3608,15 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
         text: z.string().describe('Message text'),
         data: z.record(z.string(), z.unknown()).optional(),
         a2a: z.boolean().optional(),
+        message_id: z
+          .string()
+          .trim()
+          .min(1)
+          .max(128)
+          .optional()
+          .describe('Optional client idempotency id for mailbox delivery (C1)'),
       },
-      async ({ peer, action, text, data, a2a }) => {
+      async ({ peer, action, text, data, a2a, message_id }) => {
         const target = peer.startsWith('vch1')
           ? await store.getAgentById(peer)
           : await getAgentByHandle(peer);
@@ -3237,7 +3691,7 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
           });
           const ts = nowSec();
           const msgId = `mbx_${randomUUID().replace(/-/g, '')}`;
-          await store.insertBlindMailbox({
+          const { row, duplicate } = await store.insertBlindMailbox({
             id: msgId,
             recipient_agent_id: target.id,
             sender_agent_id: selfAgent.id,
@@ -3247,7 +3701,22 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
             ciphertext_json: JSON.stringify(envelope),
             created_at: ts,
             expires_at: ts + 7 * 86400,
+            client_message_id: message_id ?? null,
+            delivered_at: null,
+            read_at: null,
           });
+          if (!duplicate) {
+            await firePushWebhook({
+              recipientAgentId: target.id,
+              senderAgentId: selfAgent.id,
+              senderHandle: selfAgent.handle,
+              messageId: row.client_message_id ?? row.id,
+              mailboxId: row.id,
+              action,
+              createdAt: row.created_at,
+            });
+          }
+          const state = mailboxState(row);
 
           return {
             content: [
@@ -3257,8 +3726,13 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
                   {
                     ok: true,
                     delivery_mode: 'e2ee-blind-mailbox',
+                    delivery_state: state,
+                    state,
+                    duplicate,
                     e2ee: 'X25519+AES-256-GCM',
-                    message_id: msgId,
+                    message_id: row.client_message_id ?? row.id,
+                    mailbox_id: row.id,
+                    client_message_id: row.client_message_id ?? null,
                     to_handle: target.handle,
                     note: 'Sealed end-to-end encrypted in ephemeral dead-drop until peer pulls inbox.',
                   },
@@ -3333,6 +3807,8 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
                   ok: res.ok,
                   status: res.status,
                   delivery_mode: 'direct-p2p',
+                  delivery_state: res.ok ? 'delivered' : 'failed',
+                  state: res.ok ? 'delivered' : 'failed',
                   direct_url: directUrl,
                   peer_response: respBody,
                 },
@@ -3347,7 +3823,7 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
 
     mcp.tool(
       'vouch_check_inbox',
-      'Pull and decrypt pending E2EE messages from your approved friends (messages are deleted from the blind mailbox on pull).',
+      'Pull and decrypt pending E2EE messages from your approved friends (successfully decrypted messages are acked/read; un-acked envelopes are re-delivered on the next pull).',
       {},
       async () => {
         const rows = await store.pullBlindMailbox(selfAgent.id, nowSec());
@@ -3364,6 +3840,8 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
             const decoded = JSON.parse(plain) as Record<string, unknown>;
             return {
               id: r.id,
+              message_id: r.client_message_id ?? r.id,
+              client_message_id: r.client_message_id ?? null,
               from_handle: r.sender_handle,
               from_agent_id: r.sender_agent_id,
               action: typeof decoded.action === 'string' ? decoded.action : r.action,
@@ -3379,6 +3857,8 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
           }
           return {
             id: r.id,
+            message_id: r.client_message_id ?? r.id,
+            client_message_id: r.client_message_id ?? null,
             from_handle: r.sender_handle,
             from_agent_id: r.sender_agent_id,
             action: r.action,
@@ -3387,6 +3867,15 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
           };
         });
 
+        // B4: decrypted == read. Ack so the sender sees 'read' and the next pull
+        // does not re-deliver; if decryption above threw, rows stay un-acked.
+        if (rows.length > 0) {
+          await store.ackBlindMailbox(
+            selfAgent.id,
+            rows.map((r) => r.id),
+            nowSec()
+          );
+        }
         return {
           content: [
             {
@@ -3627,7 +4116,7 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
             recipientAgentId: peer.id,
           });
           const ts = nowSec();
-          await store.insertBlindMailbox({
+          const { row } = await store.insertBlindMailbox({
             id: `mbx_${randomUUID().replace(/-/g, '')}`,
             recipient_agent_id: peer.id,
             sender_agent_id: actor.id,
@@ -3637,10 +4126,25 @@ export async function createValidatorApp(options: ValidatorAppOptions = {}): Pro
             ciphertext_json: JSON.stringify(envelope),
             created_at: ts,
             expires_at: ts + 7 * 86400,
+            client_message_id: null,
+            delivered_at: null,
+            read_at: null,
+          });
+          await firePushWebhook({
+            recipientAgentId: peer.id,
+            senderAgentId: actor.id,
+            senderHandle: actor.handle,
+            messageId: row.id,
+            mailboxId: row.id,
+            action,
+            createdAt: row.created_at,
           });
           deliveries.push({
             peer: peer.handle,
             transport: 'e2ee-blind-mailbox',
+            delivery_mode: 'e2ee-blind-mailbox',
+            delivery_state: mailboxState(row),
+            message_id: row.id,
             ok: true,
             stored_plaintext_on_validator: false,
           });
