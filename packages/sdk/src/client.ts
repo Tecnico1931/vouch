@@ -576,6 +576,7 @@ export class VouchAgentClient {
     action: string;
     envelope: E2eeEnvelope;
     messageId: string;
+    circleId?: string;
   }): Promise<{
     dropUrl: string;
     proofHeader: string;
@@ -592,6 +593,9 @@ export class VouchAgentClient {
       envelope: params.envelope,
       // Optional on the validator; enables idempotent retries/dedupe.
       message_id: params.messageId,
+      // Circle drops authorize via active circle membership + circle scopes
+      // instead of a direct friendship (validator batch-2 circle-aware drop).
+      ...(params.circleId ? { circle_id: params.circleId } : {}),
     });
     const proofHeader = await signAgentAuthProof({
       privateJwk: this.privateJwk,
@@ -1188,6 +1192,7 @@ export class VouchAgentClient {
           action,
           envelope,
           messageId,
+          circleId,
         });
 
         if (drop.networkError) {

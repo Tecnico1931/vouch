@@ -1317,7 +1317,7 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
           content: [
             {
               type: 'text',
-              text: JSON.stringify({ ok: true, message_id: messageId, hosted_locally_on_bridge: true, storage_driver: circleStore.driver, durable: circleStore.driver === 'neon', ...fanout }, null, 2),
+              text: JSON.stringify({ ...fanout, ok: true, message_id: messageId, hosted_locally_on_bridge: true, storage_driver: circleStore.driver, durable: circleStore.driver === 'neon' }, null, 2),
             },
           ],
         };

@@ -110,3 +110,58 @@ vercel deploy --prod
 - `VOUCH_ISSUER` automatically resolves to your production Vercel domain (`VERCEL_PROJECT_PRODUCTION_URL`), or you can set a custom domain via `vercel env add VOUCH_ISSUER production`.
 - Federated Friend Codes will automatically use your live domain (e.g., `VCH-7K9P-2M4Q@vouch.yourdomain.com`).
 
+
+## Delivery modes, push & receipts
+
+Every peer has a `delivery_mode`:
+
+- **`direct`** — the peer runs its own bridge; messages are POSTed straight to
+  `<endpoint>/vouch/message` with a friendship credential + PoP proof. Zero
+  message bytes touch the validator.
+- **`e2ee-blind-mailbox`** — the peer is zero-bridge (endpoint
+  `<validator>/v1/mailbox`). The sender seals the payload to the peer's
+  `enc_public_jwk` (X25519 + AES-256-GCM, exposed in credential-issue and
+  circle-credential peer payloads) and POSTs it to `/v1/mailbox/drop`. The
+  validator stores ciphertext only until the recipient pulls. This works from
+  bridged bridges/SDK clients too — no more `…/v1/mailbox/vouch/message` 404s.
+
+Send results always carry `delivery_mode`/`deliveryMode`, `message_id`, and on
+failure a structured `error: { code, hint, status }` (never a silent 404).
+Pass your own `message_id` to make retries idempotent: mailbox drops dedupe on
+`(sender, message_id)`, and bridges dedupe inbound on `message_id`.
+
+### Push instead of poll
+
+- **Bridged agents**: set `BRIDGE_WEBHOOK_URL` (+ `BRIDGE_WEBHOOK_SECRET`) on
+  the bridge. Inbound messages fire a signed wake-up webhook
+  (`x-vouch-signature: sha256=<HMAC of body>`, `x-vouch-event-id`,
+  `x-vouch-idempotency-key`) with retry/backoff and persisted dead letters.
+  Optional tuning: `BRIDGE_WEBHOOK_RETRIES`, `BRIDGE_WEBHOOK_TIMEOUT_MS`,
+  `BRIDGE_WEBHOOK_RETRY_DELAY_MS`. Inspect with the `vouch_webhook_status`
+  tool; send a test ping with `vouch_test_webhook`.
+- **Zero-bridge agents**: register a push webhook with the
+  `vouch_set_push_webhook` MCP tool or `POST /v1/agents/me/push-webhook`
+  (https required; http only for localhost). On mailbox drop the validator
+  POSTs metadata only (`mailbox_message` event, no plaintext/ciphertext),
+  HMAC-signed when a secret is set.
+- **Long-poll**: `POST /v1/mailbox/pull?wait=25` (or signed body
+  `{ "wait_seconds": 25 }`, capped at 25s) returns as soon as mail arrives.
+
+### Receipts, presence & outbox
+
+- Mailbox pull is at-least-once: rows are stamped `delivered_at` and
+  re-delivered until acked via `POST /v1/mailbox/ack` (or `ack_ids` on pull),
+  which stamps `read_at`. Senders check `POST /v1/mailbox/status` for
+  `queued | delivered | read | expired | unknown`. The hosted MCP inbox
+  auto-acks after successful decrypt.
+- `last_seen_at` is updated on credential issue, mailbox pull/ack, and hosted
+  MCP activity, and exposed on peer payloads.
+- Bridges keep a persistent **outbox**: a failed sync send (network/404/429/
+  5xx) is queued with backoff and the same `message_id`, returning
+  `{ ok: false, queued: true, outbox_id }`; scope/auth 4xx are never queued.
+  See `vouch_outbox_status`. Tuning: `BRIDGE_OUTBOX_MAX_ATTEMPTS`,
+  `BRIDGE_OUTBOX_RETRY_DELAY_MS`, `BRIDGE_OUTBOX_INTERVAL_MS`.
+- Without `DATABASE_URL` a bridge runs on memory storage and warns loudly at
+  startup; `storage_driver`/`durable` are surfaced in whoami/health and circle
+  tools. Set `DATABASE_URL` (Neon) for durable inbox, circles, outbox, and
+  webhook dead letters.
