@@ -1,7 +1,9 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { createHmac } from 'node:crypto';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createValidatorApp, type ValidatorContext } from '@vouch/validator/app';
 import { VouchAgentClient } from '@vouch/sdk';
 import { createAgentBridgeApp } from './bridge.js';
+import { MemoryInboxStore, type InboxMessage } from './inbox.js';
 
 const cleanups: Array<() => void> = [];
 
@@ -106,7 +108,10 @@ describe('@vouch/agent-bridge Remote MCP + Direct P2P', () => {
     expect(names).toContain('vouch_save_recommendation');
     expect(names).toContain('vouch_ask_friends_recommendations');
     expect(names).toContain('vouch_request_warm_intro');
-    expect(names.length).toBe(28);
+    expect(names).toContain('vouch_webhook_status');
+    expect(names).toContain('vouch_test_webhook');
+    expect(names).toContain('vouch_outbox_status');
+    expect(names.length).toBe(31);
 
     const callBridgeMcp = async (
       bridgeApp: typeof raulBridge.app,
@@ -327,6 +332,47 @@ describe('@vouch/agent-bridge Remote MCP + Direct P2P', () => {
     expect(parsedInbox.messages[0].from_handle).toBe('@friend');
     expect(parsedInbox.messages[0].text).toContain('OpenAI Dot');
 
+    // 4b. C1 inbound idempotency: same payload.message_id delivered twice is
+    // stored once; the retry is acknowledged with duplicate:true. B4: mark
+    // read records read_at.
+    const idemPayload = { action: 'chat', text: 'idempotent hello', message_id: 'msg_test_idem_1' };
+    const idemFirst = await friendClient.sendDirect('@raul', idemPayload);
+    expect(idemFirst.status).toBe(200);
+    expect((idemFirst.body as { duplicate: boolean }).duplicate).toBe(false);
+    const idemRetry = await friendClient.sendDirect('@raul', idemPayload);
+    expect(idemRetry.status).toBe(200);
+    expect((idemRetry.body as { duplicate: boolean; message_id: string }).duplicate).toBe(true);
+    expect((idemRetry.body as { message_id: string }).message_id).toBe('msg_test_idem_1');
+    const inboxAfterIdem = await callBridgeMcp(
+      raulBridge.app,
+      'http://raul-bridge.local',
+      'secret-bridge-token-123',
+      'vouch_check_inbox',
+      {}
+    );
+    expect(inboxAfterIdem.count).toBe(2);
+    const marked = await callBridgeMcp(
+      raulBridge.app,
+      'http://raul-bridge.local',
+      'secret-bridge-token-123',
+      'vouch_mark_read',
+      { message_ids: ['msg_test_idem_1'] }
+    );
+    expect(marked.marked_read).toBe(1);
+    expect(marked.read_at).toBeTruthy();
+    const inboxAfterRead = await callBridgeMcp(
+      raulBridge.app,
+      'http://raul-bridge.local',
+      'secret-bridge-token-123',
+      'vouch_check_inbox',
+      {}
+    );
+    const idemMsg = inboxAfterRead.messages.find(
+      (m: { id: string }) => m.id === 'msg_test_idem_1'
+    );
+    expect(idemMsg.read).toBe(true);
+    expect(idemMsg.read_at).toBeTruthy();
+
     // 5. #12 Scoped Micro-Protocols: recs:trusted & intro:double-opt-in directly P2P!
     await fetchImpl(`http://validator.local/v1/friendships/${friendship.id}/scopes`, {
       method: 'PATCH',
@@ -399,5 +445,272 @@ describe('@vouch/agent-bridge Remote MCP + Direct P2P', () => {
     expect(availCheck.ok).toBe(true);
     expect(availCheck.available_slot_ids).toContain('slot_1');
     expect(availCheck.busy_slot_ids).toContain('slot_2');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Batch 1+2 reliability: webhook hardening, outbox, dedupe, persistence honesty
+// ---------------------------------------------------------------------------
+
+function fakeClient(sendDirectImpl: (...args: unknown[]) => Promise<unknown>): VouchAgentClient {
+  return {
+    agentId: 'vch1fakeagent',
+    handle: '@fake',
+    displayName: 'Fake Agent',
+    jkt: 'fake-jkt',
+    endpointUrl: 'http://fake-bridge.local',
+    validatorUrl: 'http://validator.local',
+    publicJwk: { kty: 'OKP', crv: 'Ed25519', x: 'fake-x' },
+    createSignedEndpointRecord: async () => ({}),
+    sendDirect: sendDirectImpl,
+    listCircles: async () => ({ circles: [] }),
+  } as unknown as VouchAgentClient;
+}
+
+async function callFakeMcp(
+  bridge: Awaited<ReturnType<typeof createAgentBridgeApp>>,
+  name: string,
+  args: Record<string, unknown>
+) {
+  const r = await bridge.app.request('http://fake-bridge.local/mcp', {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer test-key',
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+  });
+  expect(r.status).toBe(200);
+  const rpc = (await r.json()) as { result: { content: Array<{ text: string }> } };
+  return JSON.parse(rpc.result.content[0].text);
+}
+
+describe('bridge reliability (webhook / outbox / dedupe / storage honesty)', () => {
+  it('B1: signs webhook bodies (HMAC), retries with event/idempotency ids, dead-letters after exhausting attempts', async () => {
+    const calls: Array<{ headers: Record<string, string>; body: string }> = [];
+    let mode: 'flaky' | 'down' = 'flaky';
+    const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ headers: init?.headers as Record<string, string>, body: String(init?.body) });
+      if (mode === 'down') return new Response('down', { status: 503 });
+      if (calls.length < 3) return new Response('err', { status: 500 });
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+
+    const bridge = await createAgentBridgeApp({
+      client: fakeClient(async () => ({ ok: true, status: 200, body: {}, credential: { scopes: [] } })),
+      apiKey: 'test-key',
+      fetchImpl,
+      webhookUrl: 'https://hooks.example.test/secret-path',
+      webhookSecret: 'whsec-test',
+      webhookRetries: 3,
+      webhookRetryDelayMs: 1,
+      webhookTimeoutMs: 1000,
+      outboxIntervalMs: 0,
+    });
+
+    const ping = await callFakeMcp(bridge, 'vouch_test_webhook', {});
+    expect(ping.ok).toBe(true);
+    expect(ping.attempts).toBe(3);
+    expect(ping.signed).toBe(true);
+    expect(calls.length).toBe(3);
+    for (const call of calls) {
+      const expectedSig = `sha256=${createHmac('sha256', 'whsec-test').update(call.body).digest('hex')}`;
+      expect(call.headers['x-vouch-signature']).toBe(expectedSig);
+      expect(call.headers['x-vouch-bridge-secret']).toBe('whsec-test');
+      expect(call.headers['x-vouch-event-id']).toBe(ping.event_id);
+      expect(call.headers['x-vouch-idempotency-key']).toBe(ping.event_id);
+      expect(JSON.parse(call.body).event_id).toBe(ping.event_id);
+    }
+
+    mode = 'down';
+    calls.length = 0;
+    const failed = await callFakeMcp(bridge, 'vouch_test_webhook', {});
+    expect(failed.ok).toBe(false);
+    expect(failed.attempts).toBe(3);
+    expect(failed.dead_lettered).toBe(true);
+
+    const status = await callFakeMcp(bridge, 'vouch_webhook_status', {});
+    expect(status.configured).toBe(true);
+    expect(status.webhook_origin).toBe('https://hooks.example.test');
+    expect(status.dead_letter_count).toBe(1);
+    expect(status.dead_letters[0].event_id).toBe(failed.event_id);
+    expect(status.dead_letters[0].attempts).toBe(3);
+    expect(status.delivery_log[0].ok).toBe(false);
+    expect(status.delivery_log[1].ok).toBe(true);
+  });
+
+  it('C1/B4: memory inbox dedupes on id and records read_at once', async () => {
+    const store = new MemoryInboxStore();
+    const msg: InboxMessage = {
+      id: 'msg_dedupe_1',
+      client_message_id: 'msg_dedupe_1',
+      received_at: new Date().toISOString(),
+      from_agent_id: 'vch1peer',
+      from_handle: '@peer',
+      friendship_id: 'fr_1',
+      scopes: ['chat'],
+      transport: 'vouch-http',
+      action: 'chat',
+      text: 'hello',
+      data: null,
+      proof_nonce: 'nonce',
+      read: false,
+      read_at: null,
+    };
+    const first = await store.append(msg);
+    const second = await store.append({ ...msg, text: 'hello again (retry)' });
+    expect(first.duplicate).toBe(false);
+    expect(second.duplicate).toBe(true);
+    expect(second.message.text).toBe('hello');
+    expect((await store.list()).length).toBe(1);
+    expect((await store.stats()).unread_count).toBe(1);
+
+    expect(await store.markRead(['msg_dedupe_1'])).toBe(1);
+    const readAt = (await store.list())[0].read_at;
+    expect(readAt).toBeTruthy();
+    expect(await store.markRead(['msg_dedupe_1'])).toBe(0);
+    expect((await store.list())[0].read_at).toBe(readAt);
+    expect((await store.stats()).unread_count).toBe(0);
+  });
+
+  it('B5: queues retryable send failures, retries with same message_id, surfaces mailbox delivery, never queues 403', async () => {
+    const sent: Array<{ payload: Record<string, unknown>; opts: Record<string, unknown> }> = [];
+    let behavior: 'throw' | 'mailbox' | 'forbidden' = 'throw';
+    const bridge = await createAgentBridgeApp({
+      client: fakeClient(async (_peer, payload, opts) => {
+        sent.push({ payload: payload as Record<string, unknown>, opts: opts as Record<string, unknown> });
+        if (behavior === 'throw') throw new Error('fetch failed');
+        if (behavior === 'forbidden') {
+          return {
+            ok: false,
+            status: 403,
+            body: { code: 'INSUFFICIENT_SCOPE' },
+            credential: { scopes: [] },
+            error: { code: 'INSUFFICIENT_SCOPE', hint: 'no chat scope', status: 403 },
+          };
+        }
+        return {
+          ok: true,
+          status: 202,
+          body: { queued: true },
+          directUrl: 'http://validator.local/mailbox',
+          credential: { scopes: ['chat'] },
+          deliveryMode: 'e2ee-blind-mailbox',
+          messageId: (opts as { messageId: string }).messageId,
+        };
+      }),
+      apiKey: 'test-key',
+      outboxIntervalMs: 0,
+      outboxRetryDelayMs: 0,
+      outboxMaxAttempts: 3,
+    });
+
+    const queued = await callFakeMcp(bridge, 'vouch_send_direct_message', {
+      peer: '@bishop',
+      text: 'lunch Thursday?',
+    });
+    expect(queued.ok).toBe(false);
+    expect(queued.queued).toBe(true);
+    expect(queued.outbox_id).toBeTruthy();
+    expect(queued.message_id).toBeTruthy();
+    expect(queued.error.code).toBe('NETWORK_ERROR');
+    expect(queued.relayed_through_validator).toBe(false);
+
+    behavior = 'mailbox';
+    const status = await callFakeMcp(bridge, 'vouch_outbox_status', {});
+    expect(status.processed_due.sent).toBe(1);
+    expect(status.pending_count).toBe(0);
+    expect(status.recently_sent[0].message_id).toBe(queued.message_id);
+    // Retry replayed the same idempotency key in payload and SDK opts.
+    const retry = sent[sent.length - 1];
+    expect(retry.payload.message_id).toBe(queued.message_id);
+    expect(retry.opts.messageId).toBe(queued.message_id);
+
+    const direct = await callFakeMcp(bridge, 'vouch_send_direct_message', {
+      peer: '@bishop',
+      text: 'mailbox hello',
+    });
+    expect(direct.ok).toBe(true);
+    expect(direct.delivery_mode).toBe('e2ee-blind-mailbox');
+    expect(direct.relayed_through_validator).toBe(true);
+    expect(direct.scopes_used).toEqual(['chat']);
+    expect(direct.error).toBeNull();
+
+    behavior = 'forbidden';
+    const denied = await callFakeMcp(bridge, 'vouch_send_direct_message', {
+      peer: '@bishop',
+      text: 'should not queue',
+    });
+    expect(denied.ok).toBe(false);
+    expect(denied.queued).toBe(false);
+    expect(denied.error.code).toBe('INSUFFICIENT_SCOPE');
+    const after = await callFakeMcp(bridge, 'vouch_outbox_status', {});
+    expect(after.pending_count).toBe(0);
+    expect(after.dead_count).toBe(0);
+  });
+
+  it('B5: 404 peer endpoint queues, then dead-letters after max attempts', async () => {
+    const bridge = await createAgentBridgeApp({
+      client: fakeClient(async () => ({
+        ok: false,
+        status: 404,
+        body: { error: 'not found' },
+        credential: { scopes: ['chat'] },
+        error: { code: 'PEER_ENDPOINT_NOT_FOUND', hint: 'peer bridge 404', status: 404 },
+      })),
+      apiKey: 'test-key',
+      outboxIntervalMs: 0,
+      outboxRetryDelayMs: 0,
+      outboxMaxAttempts: 2,
+    });
+
+    const queued = await callFakeMcp(bridge, 'vouch_send_direct_message', {
+      peer: '@bishop',
+      text: 'anyone home?',
+    });
+    expect(queued.ok).toBe(false);
+    expect(queued.queued).toBe(true);
+    expect(queued.error.code).toBe('PEER_ENDPOINT_NOT_FOUND');
+
+    const status = await callFakeMcp(bridge, 'vouch_outbox_status', {});
+    expect(status.processed_due.dead).toBe(1);
+    expect(status.pending_count).toBe(0);
+    expect(status.dead_count).toBe(1);
+    expect(status.dead_letters[0].attempts).toBe(2);
+    expect(status.dead_letters[0].last_error.code).toBe('PEER_ENDPOINT_NOT_FOUND');
+    expect(status.storage_driver).toBe('memory');
+    expect(status.durable).toBe(false);
+  });
+
+  it('C2: memory driver warns loudly at startup and health/whoami surface storage + queue state', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const bridge = await createAgentBridgeApp({
+        client: fakeClient(async () => ({ ok: true, status: 200, body: {}, credential: { scopes: [] } })),
+        apiKey: 'test-key',
+        outboxIntervalMs: 0,
+      });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('storage driver=memory'));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('NOT durable'));
+
+      const healthRes = await bridge.app.request('http://fake-bridge.local/health');
+      expect(healthRes.status).toBe(200);
+      const health = (await healthRes.json()) as Record<string, unknown>;
+      expect(health.storage_driver).toBe('memory');
+      expect((health.storage as { durable: boolean }).durable).toBe(false);
+      expect(health.webhook_configured).toBe(false);
+      expect(health.unread_count).toBe(0);
+      expect(health.outbox).toEqual({ pending: 0, dead: 0 });
+      expect(health.webhook_dead_letters).toBe(0);
+
+      const whoami = await callFakeMcp(bridge, 'vouch_whoami', {});
+      expect(whoami.storage_driver).toBe('memory');
+      expect(whoami.storage.circles).toBe('memory');
+      expect(whoami.webhook_configured).toBe(false);
+      expect(whoami.outbox).toEqual({ pending: 0, dead: 0 });
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

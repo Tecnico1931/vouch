@@ -5,6 +5,35 @@ import { MemoryInboxStore, NeonInboxStore, type BridgeInboxStore } from './inbox
 
 export { createAgentBridgeApp, type BridgeAppOptions } from './bridge.js';
 
+/**
+ * Bridge environment variables:
+ *   BRIDGE_API_KEY               Owner bearer token for /mcp (required in prod).
+ *   VOUCH_BRIDGE_URL             Public bridge URL (else Vercel URL / request origin).
+ *   VOUCH_VALIDATOR_URL          Validator base URL.
+ *   VOUCH_TRUSTED_VALIDATORS     Comma-separated trusted validator URLs.
+ *   VOUCH_AGENT_HANDLE / VOUCH_AGENT_NAME / VOUCH_AGENT_BIO / VOUCH_AGENT_IDENTITY_JSON
+ *   BRIDGE_DATABASE_URL | DATABASE_URL
+ *                                Neon/Postgres URL. Without it the bridge runs on
+ *                                the in-memory driver: inbox, circles, outbox and
+ *                                webhook dead letters are NOT durable (loud startup
+ *                                warning; storage_driver surfaced in whoami/health).
+ *   BRIDGE_WEBHOOK_URL           Wake-up webhook for inbound messages/approvals.
+ *   BRIDGE_WEBHOOK_SECRET        When set, webhook bodies are HMAC-SHA256 signed
+ *                                (x-vouch-signature: sha256=<hex>; the legacy
+ *                                x-vouch-bridge-secret header is also sent).
+ *                                Every delivery carries x-vouch-event-id and
+ *                                x-vouch-idempotency-key headers.
+ *   BRIDGE_WEBHOOK_RETRIES       Max webhook delivery attempts incl. first (default 3, 1-10).
+ *   BRIDGE_WEBHOOK_TIMEOUT_MS    Per-attempt webhook timeout (default 5000).
+ *   BRIDGE_WEBHOOK_RETRY_DELAY_MS Base webhook backoff, doubled per attempt (default 500).
+ *   BRIDGE_OUTBOX_MAX_ATTEMPTS   Outbound queue attempts before dead-letter (default 8).
+ *   BRIDGE_OUTBOX_RETRY_DELAY_MS Base outbox backoff, doubled, capped 1h (default 60000).
+ *   BRIDGE_OUTBOX_INTERVAL_MS    Outbox sweep interval, 0 disables timer (default 60000);
+ *                                due entries are also processed opportunistically on
+ *                                tool calls, which matters on serverless runtimes.
+ *   TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID  Optional approval notifications.
+ */
+
 let cachedBridgePromise: Promise<Awaited<ReturnType<typeof createAgentBridgeApp>>> | null = null;
 
 function resolveBridgeUrl(requestUrl: string): string {

@@ -14,6 +14,12 @@ export interface WorkerEnv {
   BRIDGE_DATABASE_URL?: string;
   BRIDGE_WEBHOOK_URL?: string;
   BRIDGE_WEBHOOK_SECRET?: string;
+  BRIDGE_WEBHOOK_RETRIES?: string;
+  BRIDGE_WEBHOOK_TIMEOUT_MS?: string;
+  BRIDGE_WEBHOOK_RETRY_DELAY_MS?: string;
+  BRIDGE_OUTBOX_MAX_ATTEMPTS?: string;
+  BRIDGE_OUTBOX_RETRY_DELAY_MS?: string;
+  BRIDGE_OUTBOX_INTERVAL_MS?: string;
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_CHAT_ID?: string;
   [key: string]: unknown;

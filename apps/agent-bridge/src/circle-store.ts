@@ -43,7 +43,8 @@ export interface LocalGroupEventResponse {
 export interface BridgeCircleStore {
   readonly driver: 'memory' | 'neon';
   init(): Promise<void>;
-  appendMessage(msg: LocalCircleMessage): Promise<void>;
+  /** Idempotent on msg.id (C1): duplicate=true when already stored. */
+  appendMessage(msg: LocalCircleMessage): Promise<{ duplicate: boolean }>;
   listMessages(circleId: string, limit?: number): Promise<LocalCircleMessage[]>;
   upsertEvent(ev: LocalGroupEvent): Promise<void>;
   getEvent(eventId: string): Promise<LocalGroupEvent | null>;
@@ -130,11 +131,11 @@ export class MemoryCircleStore implements BridgeCircleStore {
 
   async init(): Promise<void> {}
 
-  async appendMessage(msg: LocalCircleMessage): Promise<void> {
-    if (!this.messages.some((m) => m.id === msg.id)) {
-      this.messages.unshift(msg);
-      if (this.messages.length > 500) this.messages.length = 500;
-    }
+  async appendMessage(msg: LocalCircleMessage): Promise<{ duplicate: boolean }> {
+    if (this.messages.some((m) => m.id === msg.id)) return { duplicate: true };
+    this.messages.unshift(msg);
+    if (this.messages.length > 500) this.messages.length = 500;
+    return { duplicate: false };
   }
 
   async listMessages(circleId: string, limit = 30): Promise<LocalCircleMessage[]> {
@@ -239,12 +240,14 @@ export class NeonCircleStore implements BridgeCircleStore {
     `;
   }
 
-  async appendMessage(msg: LocalCircleMessage): Promise<void> {
-    await this.getSql()`
+  async appendMessage(msg: LocalCircleMessage): Promise<{ duplicate: boolean }> {
+    const rows = (await this.getSql()`
       INSERT INTO bridge_circle_messages (id, circle_id, from_agent_id, from_handle, action, text, data_json, created_at)
       VALUES (${msg.id}, ${msg.circle_id}, ${msg.from_agent_id}, ${msg.from_handle}, ${msg.action}, ${msg.text}, ${msg.data ? JSON.stringify(msg.data) : null}, ${msg.created_at})
       ON CONFLICT (id) DO NOTHING
-    `;
+      RETURNING id
+    `) as Array<Record<string, unknown>>;
+    return { duplicate: rows.length === 0 };
   }
 
   async listMessages(circleId: string, limit = 30): Promise<LocalCircleMessage[]> {

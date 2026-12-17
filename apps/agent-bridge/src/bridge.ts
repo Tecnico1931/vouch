@@ -1,4 +1,4 @@
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -18,7 +18,14 @@ import {
   honoVouchMiddleware,
   type VouchEnv,
 } from '@vouch/sdk';
-import { MemoryInboxStore, NeonInboxStore, type BridgeInboxStore, type InboxMessage } from './inbox.js';
+import {
+  MemoryInboxStore,
+  NeonInboxStore,
+  type AppendInboxResult,
+  type BridgeInboxStore,
+  type InboxMessage,
+  type OutboxEntry,
+} from './inbox.js';
 import {
   MemoryCircleStore,
   NeonCircleStore,
@@ -69,10 +76,73 @@ export interface BridgeAppOptions {
   recsStore?: BridgeRecsStore;
   webhookUrl?: string;
   webhookSecret?: string;
+  /** Max webhook delivery attempts incl. the first (env BRIDGE_WEBHOOK_RETRIES, default 3). */
+  webhookRetries?: number;
+  /** Per-attempt webhook timeout ms (env BRIDGE_WEBHOOK_TIMEOUT_MS, default 5000). */
+  webhookTimeoutMs?: number;
+  /** Base webhook retry backoff ms, doubled per attempt (env BRIDGE_WEBHOOK_RETRY_DELAY_MS, default 500). */
+  webhookRetryDelayMs?: number;
+  /** Max outbox send attempts before dead-letter (env BRIDGE_OUTBOX_MAX_ATTEMPTS, default 8). */
+  outboxMaxAttempts?: number;
+  /** Base outbox retry backoff ms, doubled per attempt, capped 1h (env BRIDGE_OUTBOX_RETRY_DELAY_MS, default 60000). */
+  outboxRetryDelayMs?: number;
+  /** Outbox sweep interval ms, 0 disables the timer (env BRIDGE_OUTBOX_INTERVAL_MS, default 60000). */
+  outboxIntervalMs?: number;
   telegramBotToken?: string;
   telegramChatId?: string;
   personaBio?: string;
   fetchImpl?: typeof fetch;
+}
+
+/**
+ * Additive sendDirect contract from the SDK mailbox-fallback work. Declared
+ * locally so this branch typechecks against the older SDK in-tree; every new
+ * field is optional and read defensively.
+ */
+type DeliveryMode = 'direct' | 'e2ee-blind-mailbox';
+interface SendDirectErrorShape {
+  code: string;
+  hint?: string;
+  status?: number | null;
+}
+interface SendDirectResultExt {
+  status: number;
+  ok: boolean;
+  body: unknown;
+  directUrl?: string;
+  credential?: { scopes?: string[] };
+  deliveryMode?: DeliveryMode;
+  messageId?: string;
+  error?: { code?: string; hint?: string; status?: number | null } | null;
+}
+type SendDirectFn = (
+  peer: string,
+  payload: Record<string, unknown>,
+  opts?: { path?: string; a2a?: boolean; validatorUrl?: string; messageId?: string }
+) => Promise<SendDirectResultExt>;
+
+/** Validate a caller/client-supplied idempotency message id (C1). */
+function validClientMessageId(value: unknown): string | null {
+  return typeof value === 'string' &&
+    value.length >= 1 &&
+    value.length <= 128 &&
+    /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value)
+    ? value
+    : null;
+}
+
+function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
+  const n = value === undefined || !Number.isFinite(value) ? fallback : Math.floor(value);
+  return Math.min(max, Math.max(min, n));
+}
+
+function envInt(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name];
+  return clampInt(raw === undefined ? undefined : Number(raw), fallback, min, max);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function safeTokenMatch(provided: string, expected: string): boolean {
@@ -108,6 +178,85 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
     options.recsStore ??
     (options.databaseUrl ? new NeonRecsStore(options.databaseUrl) : new MemoryRecsStore());
   await recsStore.init();
+
+  // Reliability config (B1/B5): explicit options win, then env, then defaults.
+  const webhookMaxAttempts = clampInt(
+    options.webhookRetries ?? envInt('BRIDGE_WEBHOOK_RETRIES', 3, 1, 10),
+    3, 1, 10
+  );
+  const webhookTimeoutMs = clampInt(
+    options.webhookTimeoutMs ?? envInt('BRIDGE_WEBHOOK_TIMEOUT_MS', 5000, 100, 60000),
+    5000, 100, 60000
+  );
+  const webhookRetryDelayMs = clampInt(
+    options.webhookRetryDelayMs ?? envInt('BRIDGE_WEBHOOK_RETRY_DELAY_MS', 500, 0, 60000),
+    500, 0, 60000
+  );
+  const outboxMaxAttempts = clampInt(
+    options.outboxMaxAttempts ?? envInt('BRIDGE_OUTBOX_MAX_ATTEMPTS', 8, 1, 50),
+    8, 1, 50
+  );
+  const outboxRetryDelayMs = clampInt(
+    options.outboxRetryDelayMs ?? envInt('BRIDGE_OUTBOX_RETRY_DELAY_MS', 60000, 0, 3600000),
+    60000, 0, 3600000
+  );
+  const outboxIntervalMs = clampInt(
+    options.outboxIntervalMs ?? envInt('BRIDGE_OUTBOX_INTERVAL_MS', 60000, 0, 3600000),
+    60000, 0, 3600000
+  );
+
+  // C2 persistence honesty: memory mode loses inbox/circles/outbox/dead
+  // letters (and a generated identity) on restart/redeploy — say so loudly.
+  const memoryStores = (
+    [
+      ['inbox', inbox],
+      ['circles', circleStore],
+      ['policy', policyStore],
+      ['approvals', approvalStore],
+      ['recs', recsStore],
+    ] as const
+  )
+    .filter(([, store]) => store.driver === 'memory')
+    .map(([name]) => name);
+  if (memoryStores.length > 0) {
+    console.warn(
+      `[vouch-bridge] WARNING: storage driver=memory for ${memoryStores.join(', ')} — ` +
+        'inbox, circles, outbox and webhook dead letters are NOT durable and will be lost on restart. ' +
+        'Set BRIDGE_DATABASE_URL (or DATABASE_URL) to a Neon/Postgres URL for persistent storage.'
+    );
+  }
+
+  const sendDirectExt: SendDirectFn = (peer, payload, opts) =>
+    (client.sendDirect as unknown as SendDirectFn)(peer, payload, opts);
+
+  /** Storage/webhook/queue summary shared by whoami, health and status tools (C2/B4). */
+  async function storageSummary() {
+    let stats: Awaited<ReturnType<BridgeInboxStore['stats']>> | null = null;
+    try {
+      stats = await inbox.stats();
+    } catch {
+      stats = null;
+    }
+    const drivers = {
+      inbox: inbox.driver,
+      circles: circleStore.driver,
+      policy: policyStore.driver,
+      approvals: approvalStore.driver,
+      recs: recsStore.driver,
+    };
+    return {
+      storage_driver: inbox.driver,
+      storage: { ...drivers, durable: Object.values(drivers).every((d) => d === 'neon') },
+      webhook_configured: Boolean(options.webhookUrl),
+      webhook_signed: Boolean(options.webhookUrl && options.webhookSecret),
+      unread_count: stats?.unread_count ?? null,
+      outbox: {
+        pending: stats?.outbox_pending ?? null,
+        dead: stats?.outbox_dead ?? null,
+      },
+      webhook_dead_letters: stats?.webhook_dead_letters ?? null,
+    };
+  }
 
   const nowSec = () => Math.floor(Date.now() / 1000);
 
@@ -152,11 +301,20 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
       secret: apiKey,
       telegramBotToken: options.telegramBotToken,
       telegramChatId: options.telegramChatId,
-      webhookUrl: options.webhookUrl,
-      webhookSecret: options.webhookSecret,
+      // Webhook delivery is handled below via deliverWebhook (HMAC + retries
+      // + dead-letter); notifyHumanApproval only does Telegram here.
       fetchImpl: fetchFn,
     });
-    return { item, ...notify };
+    let webhookSent = false;
+    if (options.webhookUrl) {
+      const delivery = await deliverWebhook(
+        'vouch.approval_requested',
+        { approval: item, approve_url: notify.approveUrl, decline_url: notify.declineUrl },
+        `evt_wh_apr_${item.id}`
+      );
+      webhookSent = delivery.ok;
+    }
+    return { item, ...notify, webhookSent };
   }
 
   async function executeApprovedItem(item: ApprovalItem): Promise<Record<string, unknown> | null> {
@@ -261,24 +419,287 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
     return false;
   }
 
+  // ---------------------------------------------------------------------------
+  // B1 webhook hardening: HMAC signature, event/idempotency ids, retry with
+  // exponential backoff + per-attempt timeout, persisted dead letters, and an
+  // in-memory delivery-log ring surfaced via vouch_webhook_status.
+  // ---------------------------------------------------------------------------
+  interface WebhookDeliveryLogEntry {
+    event_id: string;
+    event: string;
+    ok: boolean;
+    attempts: number;
+    status: number | null;
+    error: string | null;
+    dead_lettered: boolean;
+    at: string;
+  }
+  const webhookDeliveryLog: WebhookDeliveryLogEntry[] = [];
+
+  async function deliverWebhook(
+    eventType: string,
+    payload: Record<string, unknown>,
+    eventId?: string
+  ): Promise<{
+    configured: boolean;
+    ok: boolean;
+    event_id: string;
+    attempts: number;
+    status: number | null;
+    error: string | null;
+    dead_lettered: boolean;
+  }> {
+    const event_id = eventId ?? `evt_wh_${randomUUID().replace(/-/g, '')}`;
+    if (!options.webhookUrl) {
+      return { configured: false, ok: false, event_id, attempts: 0, status: null, error: 'BRIDGE_WEBHOOK_URL is not configured', dead_lettered: false };
+    }
+    const body = JSON.stringify({
+      ...payload,
+      event: eventType,
+      event_id,
+      idempotency_key: event_id,
+      recipient_handle: client.handle,
+    });
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      'x-vouch-event-id': event_id,
+      'x-vouch-idempotency-key': event_id,
+      // Compat: receivers built against the shared-secret header keep working.
+      ...(options.webhookSecret ? { 'x-vouch-bridge-secret': options.webhookSecret } : {}),
+      // Preferred verification: HMAC-SHA256 of the exact request body.
+      ...(options.webhookSecret
+        ? {
+            'x-vouch-signature': `sha256=${createHmac('sha256', options.webhookSecret)
+              .update(body)
+              .digest('hex')}`,
+          }
+        : {}),
+    };
+
+    let attempts = 0;
+    let status: number | null = null;
+    let error: string | null = null;
+    let ok = false;
+    while (attempts < webhookMaxAttempts) {
+      attempts += 1;
+      let retryable = true;
+      try {
+        const controller =
+          typeof AbortController !== 'undefined' ? new AbortController() : null;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeout = new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            controller?.abort();
+            reject(new Error(`webhook timeout after ${webhookTimeoutMs}ms`));
+          }, webhookTimeoutMs);
+        });
+        try {
+          const res = await Promise.race([
+            fetchFn(options.webhookUrl, {
+              method: 'POST',
+              headers,
+              body,
+              ...(controller ? { signal: controller.signal } : {}),
+            }),
+            timeout,
+          ]);
+          status = res.status;
+          ok = res.ok;
+          error = res.ok ? null : `HTTP ${res.status}`;
+          // 4xx (other than 429) will not fix itself; dead-letter at once.
+          retryable = res.status === 429 || res.status >= 500;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } catch (err) {
+        status = null;
+        ok = false;
+        error = err instanceof Error ? err.message : String(err);
+        retryable = true;
+      }
+      if (ok || !retryable || attempts >= webhookMaxAttempts) break;
+      await sleep(webhookRetryDelayMs * 2 ** (attempts - 1));
+    }
+
+    let deadLettered = false;
+    if (!ok) {
+      try {
+        await inbox.addWebhookDeadLetter({
+          event_id,
+          event_type: eventType,
+          url: options.webhookUrl,
+          body,
+          attempts,
+          last_error: error,
+          created_at: new Date().toISOString(),
+        });
+        deadLettered = true;
+      } catch (err) {
+        error = `${error ?? 'delivery failed'} (dead-letter persist failed: ${
+          err instanceof Error ? err.message : String(err)
+        })`;
+      }
+    }
+    webhookDeliveryLog.unshift({
+      event_id,
+      event: eventType,
+      ok,
+      attempts,
+      status,
+      error,
+      dead_lettered: deadLettered,
+      at: new Date().toISOString(),
+    });
+    if (webhookDeliveryLog.length > 50) webhookDeliveryLog.length = 50;
+    return { configured: true, ok, event_id, attempts, status, error, dead_lettered: deadLettered };
+  }
+
   async function notifyWebhook(msg: InboxMessage) {
     if (!options.webhookUrl) return;
-    try {
-      await fetchFn(options.webhookUrl, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(options.webhookSecret ? { 'x-vouch-bridge-secret': options.webhookSecret } : {}),
-        },
-        body: JSON.stringify({
-          event: 'vouch.direct_message',
-          recipient_handle: client.handle,
-          message: msg,
-        }),
-      });
-    } catch {
-      // Best-effort wake-up webhook; inbox message is already persisted
+    // Deterministic event id: a redelivered inbound message (same message_id)
+    // produces the same webhook idempotency key for the receiver.
+    await deliverWebhook('vouch.direct_message', { message: msg }, `evt_wh_${msg.id}`);
+  }
+
+  // ---------------------------------------------------------------------------
+  // B5 persistent outbox: failed direct sends are queued in the inbox store
+  // and retried with backoff. Processing happens opportunistically (on send /
+  // inbox / status tool calls and at startup) plus on an interval timer where
+  // the runtime keeps the process alive — serverless timers may not persist,
+  // which is why the opportunistic path matters.
+  // ---------------------------------------------------------------------------
+  function outboxBackoffMs(attempts: number): number {
+    return Math.min(outboxRetryDelayMs * 2 ** Math.max(0, attempts - 1), 3600000);
+  }
+
+  function shapeSendError(
+    res: SendDirectResultExt | null,
+    err?: unknown
+  ): SendDirectErrorShape {
+    if (res?.error) {
+      return {
+        code: res.error.code ?? 'SEND_FAILED',
+        ...(res.error.hint ? { hint: res.error.hint } : {}),
+        status: res.error.status ?? res.status,
+      };
     }
+    if (res) {
+      const body = res.body as { code?: unknown; error?: unknown; message?: unknown } | null;
+      const hint =
+        typeof body?.error === 'string'
+          ? body.error
+          : typeof body?.message === 'string'
+            ? body.message
+            : undefined;
+      return {
+        code: typeof body?.code === 'string' ? body.code : `HTTP_${res.status}`,
+        ...(hint ? { hint } : {}),
+        status: res.status,
+      };
+    }
+    const message = err instanceof Error ? err.message : String(err ?? 'send failed');
+    return { code: 'NETWORK_ERROR', hint: message, status: null };
+  }
+
+  /**
+   * Queue only failures that may succeed later: network errors, 404 (peer
+   * endpoint missing/moved — the pre-fix Bishop case), 429 and 5xx. Scope /
+   * auth / other 4xx failures are returned to the caller, never queued.
+   */
+  function isQueueableSendFailure(status: number | null, err?: unknown): boolean {
+    if (status !== null) return status === 404 || status === 429 || status >= 500;
+    const message = err instanceof Error ? err.message : String(err ?? '');
+    return !/insufficient|scope|unauthor|forbidden|not.*friend|unknown (peer|friend|handle)|invalid/i.test(
+      message
+    );
+  }
+
+  let outboxProcessing: Promise<{ processed: number; sent: number; dead: number }> | null = null;
+
+  function processOutboxDue(): Promise<{ processed: number; sent: number; dead: number }> {
+    if (outboxProcessing) return outboxProcessing;
+    outboxProcessing = (async () => {
+      const counts = { processed: 0, sent: 0, dead: 0 };
+      const now = Date.now();
+      const due = (await inbox.listOutbox({ status: 'pending', limit: 1000 }))
+        .filter((e) => Date.parse(e.next_attempt_at) <= now)
+        .sort((a, b) => a.created_at.localeCompare(b.created_at));
+      for (const entry of due) {
+        counts.processed += 1;
+        const attempts = entry.attempts + 1;
+        const updatedAt = new Date().toISOString();
+        let res: SendDirectResultExt | null = null;
+        let thrown: unknown;
+        try {
+          res = await sendDirectExt(entry.peer, entry.payload, {
+            a2a: entry.a2a,
+            validatorUrl: entry.validator_url ?? undefined,
+            messageId: entry.message_id,
+          });
+        } catch (err) {
+          thrown = err;
+        }
+        if (res?.ok) {
+          await inbox.saveOutbox({
+            ...entry,
+            status: 'sent',
+            attempts,
+            last_error: null,
+            updated_at: updatedAt,
+            sent_at: updatedAt,
+          });
+          counts.sent += 1;
+          continue;
+        }
+        const error = shapeSendError(res, thrown);
+        const queueable = isQueueableSendFailure(res ? res.status : null, thrown);
+        const dead = !queueable || attempts >= entry.max_attempts;
+        await inbox.saveOutbox({
+          ...entry,
+          status: dead ? 'dead' : 'pending',
+          attempts,
+          next_attempt_at: dead
+            ? entry.next_attempt_at
+            : new Date(Date.now() + outboxBackoffMs(attempts)).toISOString(),
+          last_error: error,
+          updated_at: updatedAt,
+        });
+        if (dead) counts.dead += 1;
+      }
+      return counts;
+    })().finally(() => {
+      outboxProcessing = null;
+    });
+    return outboxProcessing;
+  }
+
+  // Opportunistic startup sweep + interval where the runtime allows it.
+  void processOutboxDue().catch(() => {});
+  if (outboxIntervalMs > 0 && typeof setInterval === 'function') {
+    const timer = setInterval(() => {
+      void processOutboxDue().catch(() => {});
+    }, outboxIntervalMs);
+    (timer as { unref?: () => void }).unref?.();
+  }
+
+  /**
+   * C1 inbound append with cross-sender id-collision guard: if the supplied
+   * message_id already exists from a DIFFERENT sender, mint a fresh inbox id
+   * (keeping client_message_id) instead of dropping this sender's message.
+   */
+  async function appendInbound(
+    msg: InboxMessage,
+    clientMessageId: string | null
+  ): Promise<AppendInboxResult> {
+    const first = await inbox.append(msg);
+    if (first.duplicate && clientMessageId && first.message.from_agent_id !== msg.from_agent_id) {
+      return inbox.append({
+        ...msg,
+        id: `msg_${randomUUID().replace(/-/g, '')}`,
+        client_message_id: clientMessageId,
+      });
+    }
+    return first;
   }
 
   function buildMcpServer(): McpServer {
@@ -289,30 +710,34 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
 
     mcp.tool(
       'vouch_whoami',
-      'Return this Personal Vouch Bridge identity (self-certifying vch1 address, handle, bridge URL, A2A card URL, and validator URL).',
+      'Return this Personal Vouch Bridge identity (self-certifying vch1 address, handle, bridge URL, A2A card URL, validator URL) plus storage driver/durability, webhook configuration, unread count, and outbox/dead-letter depths.',
       {},
-      async () => ({
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(
-              {
-                agent_id: client.agentId,
-                handle: client.handle,
-                display_name: client.displayName,
-                jkt: client.jkt,
-                bridge_url: client.endpointUrl,
-                a2a_card_url: `${client.endpointUrl}/.well-known/agent-card.json`,
-                validator_url: client.validatorUrl,
-                inbox_storage: inbox.driver,
-                public_jwk: client.publicJwk,
-              },
-              null,
-              2
-            ),
-          },
-        ],
-      })
+      async () => {
+        await processOutboxDue().catch(() => {});
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  agent_id: client.agentId,
+                  handle: client.handle,
+                  display_name: client.displayName,
+                  jkt: client.jkt,
+                  bridge_url: client.endpointUrl,
+                  a2a_card_url: `${client.endpointUrl}/.well-known/agent-card.json`,
+                  validator_url: client.validatorUrl,
+                  inbox_storage: inbox.driver,
+                  ...(await storageSummary()),
+                  public_jwk: client.publicJwk,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
     );
 
     mcp.tool(
@@ -415,7 +840,8 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
 
     mcp.tool(
       'vouch_send_direct_message',
-      'Send a cryptographically authenticated direct peer-to-peer message straight to a friend agent. Zero message bytes pass through the Vouch Validator.',
+      'Send a cryptographically authenticated direct message to a friend agent. Delivery is peer-to-peer to the friend bridge when it is reachable (delivery_mode "direct"); for peers with no reachable bridge the SDK may fall back to an end-to-end-encrypted blind mailbox relayed through the validator (delivery_mode "e2ee-blind-mailbox", relayed_through_validator true) — message bytes are NOT guaranteed to bypass the validator in that mode. ' +
+        'The send is attempted synchronously first. On a retryable failure (network error, 404 peer endpoint, 429, 5xx) the message is queued in the persistent outbox and {ok:false, queued:true, outbox_id} is returned — delivery is NOT confirmed until vouch_outbox_status shows it sent; retries reuse the same message_id so the peer dedupes. Scope/auth/other 4xx failures are returned immediately and never queued. Pass message_id to make your own retries idempotent.',
       {
         peer: z.string().describe('Friend @handle or vch1... address'),
         action: z.string().default('chat').describe('Scope/action (chat, calendar:availability, calendar:propose, files:share, tasks:delegate)'),
@@ -423,39 +849,152 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
         data: z.record(z.string(), z.unknown()).optional().describe('Optional structured JSON data'),
         a2a: z.boolean().optional().describe('Send over A2A JSON-RPC 2.0 (/a2a) instead of /vouch/message'),
         validator_url: z.string().url().optional().describe('Optional federated validator URL'),
+        message_id: z
+          .string()
+          .max(128)
+          .optional()
+          .describe('Optional caller idempotency key ([A-Za-z0-9][A-Za-z0-9._:-]*); minted when omitted or invalid'),
+        queue_on_failure: z
+          .boolean()
+          .optional()
+          .describe('Queue retryable failures in the persistent outbox (default true)'),
       },
-      async ({ peer, action, text, data, a2a, validator_url }) => {
-        const payload = a2a
+      async ({ peer, action, text, data, a2a, validator_url, message_id, queue_on_failure }) => {
+        await processOutboxDue().catch(() => {});
+        const messageId = validClientMessageId(message_id) ?? `msg_${randomUUID().replace(/-/g, '')}`;
+        const payload: Record<string, unknown> = a2a
           ? {
               message: {
                 role: 'user',
                 parts: [{ type: 'text', text }],
-                metadata: { action, ...(data ?? {}) },
+                metadata: { action, ...(data ?? {}), message_id: messageId },
               },
             }
-          : { action, text, data, timestamp: new Date().toISOString() };
+          : { action, text, data, timestamp: new Date().toISOString(), message_id: messageId };
 
-        const res = await client.sendDirect(peer, payload, {
-          a2a,
-          validatorUrl: validator_url,
+        const baseResult = (res: SendDirectResultExt | null) => ({
+          message_id: res?.messageId ?? messageId,
+          delivery_mode: res?.deliveryMode ?? null,
+          relayed_through_validator: res?.deliveryMode === 'e2ee-blind-mailbox',
+          direct_url: res?.directUrl ?? null,
+          status: res?.status ?? null,
+          scopes_used: res?.credential?.scopes ?? [],
+          peer_response: res?.body ?? null,
         });
 
+        const enqueueFailure = async (error: SendDirectErrorShape) => {
+          const now = new Date().toISOString();
+          const entry: OutboxEntry = {
+            id: `out_${randomUUID().replace(/-/g, '')}`,
+            message_id: messageId,
+            peer,
+            action,
+            text,
+            payload,
+            a2a: Boolean(a2a),
+            validator_url: validator_url ?? null,
+            // The synchronous attempt above counts as attempt 1.
+            status: 1 >= outboxMaxAttempts ? 'dead' : 'pending',
+            attempts: 1,
+            max_attempts: outboxMaxAttempts,
+            next_attempt_at: new Date(Date.now() + outboxBackoffMs(1)).toISOString(),
+            last_error: error,
+            created_at: now,
+            updated_at: now,
+            sent_at: null,
+          };
+          const stored = await inbox.enqueueOutbox(entry);
+          return stored;
+        };
+
+        let res: SendDirectResultExt;
+        try {
+          res = await sendDirectExt(peer, payload, {
+            a2a,
+            validatorUrl: validator_url,
+            messageId,
+          });
+        } catch (err) {
+          const error = shapeSendError(null, err);
+          if (queue_on_failure !== false && isQueueableSendFailure(null, err)) {
+            const stored = await enqueueFailure(error);
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify(
+                    {
+                      ok: false,
+                      queued: stored.entry.status === 'pending',
+                      dead_lettered: stored.entry.status === 'dead',
+                      outbox_id: stored.entry.id,
+                      duplicate_outbox_entry: stored.duplicate,
+                      ...baseResult(null),
+                      error,
+                      note: 'Queued in the persistent outbox; delivery is not confirmed. Check vouch_outbox_status.',
+                    },
+                    null,
+                    2
+                  ),
+                },
+              ],
+            };
+          }
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({ ok: false, queued: false, ...baseResult(null), error }, null, 2),
+              },
+            ],
+          };
+        }
+
+        if (res.ok) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  { ok: true, queued: false, ...baseResult(res), error: null },
+                  null,
+                  2
+                ),
+              },
+            ],
+          };
+        }
+
+        const error = shapeSendError(res);
+        if (queue_on_failure !== false && isQueueableSendFailure(res.status)) {
+          const stored = await enqueueFailure(error);
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  {
+                    ok: false,
+                    queued: stored.entry.status === 'pending',
+                    dead_lettered: stored.entry.status === 'dead',
+                    outbox_id: stored.entry.id,
+                    duplicate_outbox_entry: stored.duplicate,
+                    ...baseResult(res),
+                    error,
+                    note: 'Queued in the persistent outbox; delivery is not confirmed. Check vouch_outbox_status.',
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          };
+        }
         return {
           content: [
             {
               type: 'text',
-              text: JSON.stringify(
-                {
-                  direct_url: res.directUrl,
-                  status: res.status,
-                  ok: res.ok,
-                  relayed_through_validator: false,
-                  scopes_used: res.credential.scopes,
-                  peer_response: res.body,
-                },
-                null,
-                2
-              ),
+              text: JSON.stringify({ ok: false, queued: false, ...baseResult(res), error }, null, 2),
             },
           ],
         };
@@ -470,7 +1009,9 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
         limit: z.number().int().min(1).max(100).optional(),
       },
       async ({ unread_only, limit }) => {
+        await processOutboxDue().catch(() => {});
         const messages = await inbox.list({ unreadOnly: unread_only, limit });
+        const summary = await storageSummary();
         return {
           content: [
             {
@@ -478,6 +1019,8 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
               text: JSON.stringify(
                 {
                   agent: client.handle,
+                  storage_driver: summary.storage_driver,
+                  unread_count: summary.unread_count,
                   count: messages.length,
                   messages,
                 },
@@ -492,14 +1035,156 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
 
     mcp.tool(
       'vouch_mark_read',
-      'Mark one or more received inbox messages as read.',
+      'Mark one or more received inbox messages as read (records a local read_at timestamp; no read receipt is sent to the peer).',
       {
         message_ids: z.array(z.string()).min(1),
       },
       async ({ message_ids }) => {
         const marked = await inbox.markRead(message_ids);
+        const summary = await storageSummary();
         return {
-          content: [{ type: 'text', text: JSON.stringify({ marked_read: marked }) }],
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                marked_read: marked,
+                read_at: new Date().toISOString(),
+                unread_count: summary.unread_count,
+              }),
+            },
+          ],
+        };
+      }
+    );
+
+    mcp.tool(
+      'vouch_webhook_status',
+      'Inspect outbound webhook configuration (HMAC signing, retry/timeout settings), the recent in-memory delivery log, and persisted webhook dead letters.',
+      {
+        limit: z.number().int().min(1).max(100).optional(),
+      },
+      async ({ limit }) => {
+        const deadLetters = await inbox.listWebhookDeadLetters(limit ?? 20);
+        let webhookOrigin: string | null = null;
+        try {
+          webhookOrigin = options.webhookUrl ? new URL(options.webhookUrl).origin : null;
+        } catch {
+          webhookOrigin = null;
+        }
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  configured: Boolean(options.webhookUrl),
+                  // Origin only: webhook URLs often carry a secret in the path.
+                  webhook_origin: webhookOrigin,
+                  signed: Boolean(options.webhookUrl && options.webhookSecret),
+                  signature_header: 'x-vouch-signature: sha256=<hmac-sha256 hex of body>',
+                  max_attempts: webhookMaxAttempts,
+                  timeout_ms: webhookTimeoutMs,
+                  retry_delay_ms: webhookRetryDelayMs,
+                  storage_driver: inbox.driver,
+                  delivery_log: webhookDeliveryLog.slice(0, limit ?? 20),
+                  dead_letter_count: (await storageSummary()).webhook_dead_letters,
+                  dead_letters: deadLetters.map((d) => ({
+                    event_id: d.event_id,
+                    event_type: d.event_type,
+                    attempts: d.attempts,
+                    last_error: d.last_error,
+                    created_at: d.created_at,
+                  })),
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+    );
+
+    mcp.tool(
+      'vouch_test_webhook',
+      'Send a signed test ping (event "vouch.webhook_test") to the configured BRIDGE_WEBHOOK_URL through the normal retry/dead-letter path and report the outcome.',
+      {},
+      async () => {
+        const delivery = await deliverWebhook('vouch.webhook_test', {
+          ping: true,
+          sent_at: new Date().toISOString(),
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ok: delivery.ok,
+                  configured: delivery.configured,
+                  event_id: delivery.event_id,
+                  attempts: delivery.attempts,
+                  status: delivery.status,
+                  error: delivery.error,
+                  dead_lettered: delivery.dead_lettered,
+                  signed: Boolean(options.webhookUrl && options.webhookSecret),
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+    );
+
+    mcp.tool(
+      'vouch_outbox_status',
+      'Inspect the persistent outbound queue: pending retries (with next_attempt_at and last_error) and dead-lettered sends that exhausted attempts. Processes due entries first unless process_due is false.',
+      {
+        limit: z.number().int().min(1).max(100).optional(),
+        process_due: z.boolean().optional().describe('Attempt due entries before reporting (default true)'),
+      },
+      async ({ limit, process_due }) => {
+        const processed =
+          process_due === false ? null : await processOutboxDue().catch(() => null);
+        const summary = await storageSummary();
+        const entries = await inbox.listOutbox({ limit: limit ?? 50 });
+        const view = (e: OutboxEntry) => ({
+          outbox_id: e.id,
+          message_id: e.message_id,
+          peer: e.peer,
+          action: e.action,
+          text: e.text,
+          status: e.status,
+          attempts: e.attempts,
+          max_attempts: e.max_attempts,
+          next_attempt_at: e.next_attempt_at,
+          last_error: e.last_error,
+          created_at: e.created_at,
+          updated_at: e.updated_at,
+          sent_at: e.sent_at,
+        });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  storage_driver: summary.storage_driver,
+                  durable: summary.storage.durable,
+                  pending_count: summary.outbox.pending,
+                  dead_count: summary.outbox.dead,
+                  processed_due: processed,
+                  pending: entries.filter((e) => e.status === 'pending').map(view),
+                  dead_letters: entries.filter((e) => e.status === 'dead').map(view),
+                  recently_sent: entries.filter((e) => e.status === 'sent').slice(0, 10).map(view),
+                },
+                null,
+                2
+              ),
+            },
+          ],
         };
       }
     );
@@ -529,6 +1214,8 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
               ...c,
               hosted_locally_on_bridge: true,
               stored_on_validator: false,
+              storage_driver: circleStore.driver,
+              durable: circleStore.driver === 'neon',
               events: enrichedEvents,
               recent_messages: messages,
             };
@@ -538,7 +1225,7 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
           content: [
             {
               type: 'text',
-              text: JSON.stringify({ agent: roster.agent, stored_on_validator: false, circles: merged }, null, 2),
+              text: JSON.stringify({ agent: roster.agent, stored_on_validator: false, storage_driver: circleStore.driver, durable: circleStore.driver === 'neon', circles: merged }, null, 2),
             },
           ],
         };
@@ -595,7 +1282,7 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
 
     mcp.tool(
       'vouch_send_circle_message',
-      'Send a scoped message DIRECTLY Peer-to-Peer to every active member bridge in a Friend Circle (zero message bytes touch the Validator).',
+      'Send a scoped message directly to every active member bridge in a Friend Circle (the Validator holds only the membership roster; per-member delivery results are reported in the fanout).',
       {
         circle_id: z.string().startsWith('cir_'),
         action: z.string().default('chat'),
@@ -630,7 +1317,7 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
           content: [
             {
               type: 'text',
-              text: JSON.stringify({ ok: true, message_id: messageId, ...fanout }, null, 2),
+              text: JSON.stringify({ ok: true, message_id: messageId, hosted_locally_on_bridge: true, storage_driver: circleStore.driver, durable: circleStore.driver === 'neon', ...fanout }, null, 2),
             },
           ],
         };
@@ -639,7 +1326,7 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
 
     mcp.tool(
       'vouch_create_group_event',
-      'Propose a new group event locally on your Personal Bridge and broadcast it DIRECTLY Peer-to-Peer to every Friend Circle member bridge. ZERO event data touches the Validator.',
+      'Propose a new group event locally on your Personal Bridge and broadcast it directly to every Friend Circle member bridge (event data lives on member bridges, not on the Validator roster).',
       {
         circle_id: z.string().startsWith('cir_'),
         title: z.string().min(2).max(100),
@@ -790,6 +1477,8 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
                   circle_id,
                   stored_on_validator: false,
                   hosted_locally_on_bridge: true,
+                  storage_driver: circleStore.driver,
+                  durable: circleStore.driver === 'neon',
                   count: enriched.length,
                   events: enriched,
                 },
@@ -1127,7 +1816,7 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
         const results: Array<Record<string, unknown>> = [];
         for (const f of eligible) {
           try {
-            const res = await client.sendDirect(
+            const res = await sendDirectExt(
               f.peer.handle,
               { category, city, q: query },
               { path: '/vouch/recs', validatorUrl: validator_url }
@@ -1136,7 +1825,9 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
               friend: f.peer.handle,
               ok: res.ok,
               status: res.status,
-              relayed_through_validator: false,
+              delivery_mode: res.deliveryMode ?? null,
+              relayed_through_validator: res.deliveryMode === 'e2ee-blind-mailbox',
+              error: res.ok ? null : shapeSendError(res),
               response: res.body,
             });
           } catch (err) {
@@ -1155,7 +1846,9 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
                 {
                   ok: true,
                   queried_friends_count: eligible.length,
-                  relayed_through_validator: false,
+                  relayed_through_validator: results.some(
+                    (r) => r.relayed_through_validator === true
+                  ),
                   results,
                 },
                 null,
@@ -1177,7 +1870,7 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
         validator_url: z.string().url().optional(),
       },
       async ({ mutual_friend, target_person, context, validator_url }) => {
-        const res = await client.sendDirect(
+        const res = await sendDirectExt(
           mutual_friend,
           { target_person, context, requested_at: new Date().toISOString() },
           { path: '/vouch/intro', validatorUrl: validator_url }
@@ -1190,8 +1883,12 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
                 {
                   ok: res.ok,
                   status: res.status,
-                  direct_url: res.directUrl,
-                  relayed_through_validator: false,
+                  direct_url: res.directUrl ?? null,
+                  delivery_mode: res.deliveryMode ?? null,
+                  message_id: res.messageId ?? null,
+                  relayed_through_validator: res.deliveryMode === 'e2ee-blind-mailbox',
+                  scopes_used: res.credential?.scopes ?? [],
+                  error: res.ok ? null : shapeSendError(res),
                   peer_response: res.body,
                 },
                 null,
@@ -1254,7 +1951,7 @@ export async function createAgentBridgeApp(options: BridgeAppOptions) {
       <div>
         <span class="pill">Online</span>
         <span class="pill">Inbox: ${esc(inbox.driver)}</span>
-        <span class="pill">Zero Validator Relay</span>
+        <span class="pill">Direct P2P · E2EE mailbox fallback</span>
       </div>
     </div>
     <div class="card">
@@ -1299,7 +1996,7 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
     });
   });
 
-  app.get('/health', (c) =>
+  app.get('/health', async (c) =>
     c.json({
       status: 'ok',
       service: 'vouch-personal-bridge',
@@ -1307,6 +2004,7 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
       agent_id: client.agentId,
       validator_url: client.validatorUrl,
       inbox_storage: inbox.driver,
+      ...(await storageSummary()),
     })
   );
 
@@ -1374,6 +2072,7 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
       action?: string;
       text?: string;
       data?: Record<string, unknown>;
+      message_id?: unknown;
     };
     const action = body.action ?? 'chat';
 
@@ -1387,8 +2086,13 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
       );
     }
 
+    // C1: honor the sender's idempotency key as the inbox id when valid.
+    const clientMessageId =
+      validClientMessageId(body.message_id) ??
+      validClientMessageId(c.req.header('x-vouch-message-id'));
     const msg: InboxMessage = {
-      id: `msg_${randomUUID().replace(/-/g, '')}`,
+      id: clientMessageId ?? `msg_${randomUUID().replace(/-/g, '')}`,
+      client_message_id: clientMessageId,
       received_at: new Date().toISOString(),
       from_agent_id: peer.agentId,
       from_handle: peer.handle,
@@ -1400,10 +2104,13 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
       data: body.data ?? null,
       proof_nonce: peer.proofNonce,
       read: false,
+      read_at: null,
     };
 
-    await inbox.append(msg);
-    await notifyWebhook(msg);
+    const appended = await appendInbound(msg, clientMessageId);
+    if (!appended.duplicate) {
+      await notifyWebhook(appended.message);
+    }
 
     // Issue #9: Optional autonomous calendar free/busy reply (zero event titles leaked!)
     let availabilityReply: Record<string, unknown> | undefined;
@@ -1431,9 +2138,11 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
 
     return c.json({
       ok: true,
+      duplicate: appended.duplicate,
       delivered_to_personal_bridge: true,
       relayed_through_validator: false,
-      message_id: msg.id,
+      message_id: appended.message.id,
+      client_message_id: clientMessageId,
       responder: { handle: client.handle, agent_id: client.agentId },
       verified_sender: {
         handle: peer.handle,
@@ -1466,8 +2175,12 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
       );
     }
 
+    const clientMessageId =
+      validClientMessageId(rpc.params?.message?.metadata?.message_id) ??
+      validClientMessageId(c.req.header('x-vouch-message-id'));
     const msg: InboxMessage = {
-      id: `msg_${randomUUID().replace(/-/g, '')}`,
+      id: clientMessageId ?? `msg_${randomUUID().replace(/-/g, '')}`,
+      client_message_id: clientMessageId,
       received_at: new Date().toISOString(),
       from_agent_id: peer.agentId,
       from_handle: peer.handle,
@@ -1479,17 +2192,22 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
       data: rpc.params?.message?.metadata ?? null,
       proof_nonce: peer.proofNonce,
       read: false,
+      read_at: null,
     };
 
-    await inbox.append(msg);
-    await notifyWebhook(msg);
+    const appended = await appendInbound(msg, clientMessageId);
+    if (!appended.duplicate) {
+      await notifyWebhook(appended.message);
+    }
 
     return c.json({
       jsonrpc: '2.0',
       id: rpc.id ?? '1',
       result: {
         status: { state: 'submitted' },
-        message_id: msg.id,
+        duplicate: appended.duplicate,
+        message_id: appended.message.id,
+        client_message_id: clientMessageId,
         relayed_through_validator: false,
         vouch_verified_peer: peer.handle,
         message: {
@@ -1497,7 +2215,7 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
           parts: [
             {
               type: 'text',
-              text: `Delivered directly to ${client.displayName}'s personal bridge inbox (id: ${msg.id}).`,
+              text: `Delivered directly to ${client.displayName}'s personal bridge inbox (id: ${appended.message.id}).`,
             },
           ],
         },
@@ -1515,17 +2233,29 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
         return c.json({ error: 'Packet circle_id does not match Circle Credential' }, 403);
       }
 
+      let circleDuplicate: boolean | undefined;
+      let circleMessageId: string | undefined;
       if (packet.type === 'circle.message') {
-        await circleStore.appendMessage({
-          id: packet.message_id,
-          circle_id: packet.circle_id,
-          from_agent_id: peer.agentId,
-          from_handle: peer.handle,
-          action: packet.action,
-          text: packet.text,
-          data: packet.data ?? null,
-          created_at: packet.created_at,
-        });
+        circleMessageId = packet.message_id;
+        circleDuplicate = (
+          await circleStore.appendMessage({
+            id: packet.message_id,
+            circle_id: packet.circle_id,
+            from_agent_id: peer.agentId,
+            from_handle: peer.handle,
+            action: packet.action,
+            text: packet.text,
+            data: packet.data ?? null,
+            created_at: packet.created_at,
+          })
+        ).duplicate;
+      } else if (
+        packet.type === 'group_event.propose' &&
+        (await circleStore.getEvent(packet.event_id))?.circle_id === packet.circle_id
+      ) {
+        // C1: redelivered proposal — already stored; do not re-queue approval.
+        circleDuplicate = true;
+        circleMessageId = packet.event_id;
       } else if (packet.type === 'group_event.propose') {
         await circleStore.upsertEvent({
           id: packet.event_id,
@@ -1543,7 +2273,7 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
           updated_at: packet.created_at,
         });
         await circleStore.appendMessage({
-          id: `cmsg_${randomUUID().replace(/-/g, '')}`,
+          id: `cmsg_${packet.event_id}`,
           circle_id: packet.circle_id,
           from_agent_id: peer.agentId,
           from_handle: peer.handle,
@@ -1611,9 +2341,13 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
 
       return c.json({
         ok: true,
+        ...(circleDuplicate !== undefined
+          ? { duplicate: circleDuplicate, message_id: circleMessageId }
+          : {}),
         delivered_to_personal_bridge: true,
         relayed_through_validator: false,
         stored_on_validator: false,
+        storage_driver: circleStore.driver,
         responder: client.handle,
         circle_id: peer.circleId,
         packet_type: packet.type,
@@ -1816,5 +2550,5 @@ A2A Agent Card:   ${esc(client.endpointUrl)}/.well-known/agent-card.json</pre>
     );
   });
 
-  return { app, client, verifier, inbox, circleStore, policyStore, approvalStore, recsStore };
+  return { app, client, verifier, inbox, circleStore, policyStore, approvalStore, recsStore, processOutboxDue, deliverWebhook };
 }
